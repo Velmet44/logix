@@ -1,0 +1,1 @@
+{"rustc":2467252760697041086,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[13051301713789685911,"build_script_build",false,9191714980813075597]],"local":[{"RerunIfChanged":{"output":"x86_64-pc-windows-gnullvm/release/build/erased-serde-ffb197dfc7f16fe4/output","paths":["build.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}

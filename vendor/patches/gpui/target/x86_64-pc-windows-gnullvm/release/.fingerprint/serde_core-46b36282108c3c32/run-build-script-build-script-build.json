@@ -1,0 +1,1 @@
+{"rustc":2467252760697041086,"features":"","declared_features":"","target":0,"profile":0,"path":0,"deps":[[11029742160753049355,"build_script_build",false,10610044757097081737]],"local":[{"RerunIfChanged":{"output":"x86_64-pc-windows-gnullvm/release/build/serde_core-46b36282108c3c32/output","paths":["build.rs"]}}],"rustflags":[],"config":0,"compile_kind":0}

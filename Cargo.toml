@@ -1,0 +1,13 @@
+[package]
+name = "logix"
+version = "0.1.0"
+edition = "2024"
+
+[dependencies]
+gpui = "0.2.2"
+serde = "1"
+serde_json = "1"
+
+[patch.crates-io]
+xattr = { path = "vendor/patches/xattr-0.2.3" }
+gpui = { path = "vendor/patches/gpui" }

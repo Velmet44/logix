@@ -1,0 +1,316 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Input",
+   "x": 80,
+   "y": 100,
+   "state": true,
+   "period_ms": 500
+  },
+  "2": {
+   "id": 2,
+   "kind": "Input",
+   "x": 80,
+   "y": 200,
+   "state": false,
+   "period_ms": 500
+  },
+  "3": {
+   "id": 3,
+   "kind": "Clock",
+   "x": 80,
+   "y": 380,
+   "state": false,
+   "period_ms": 500
+  },
+  "4": {
+   "id": 4,
+   "kind": "And",
+   "x": 300,
+   "y": 100,
+   "state": false,
+   "period_ms": 500
+  },
+  "5": {
+   "id": 5,
+   "kind": "Xor",
+   "x": 300,
+   "y": 220,
+   "state": false,
+   "period_ms": 500
+  },
+  "6": {
+   "id": 6,
+   "kind": "Not",
+   "x": 300,
+   "y": 380,
+   "state": false,
+   "period_ms": 500
+  },
+  "7": {
+   "id": 7,
+   "kind": "Led",
+   "x": 480,
+   "y": 110,
+   "state": false,
+   "period_ms": 500
+  },
+  "8": {
+   "id": 8,
+   "kind": "Led",
+   "x": 480,
+   "y": 230,
+   "state": false,
+   "period_ms": 500
+  },
+  "9": {
+   "id": 9,
+   "kind": "Led",
+   "x": 480,
+   "y": 380,
+   "state": false,
+   "period_ms": 500
+  },
+  "10": {
+   "id": 10,
+   "kind": "Button",
+   "x": 80,
+   "y": 520,
+   "state": false,
+   "period_ms": 500
+  },
+  "11": {
+   "id": 11,
+   "kind": "Button",
+   "x": 80,
+   "y": 640,
+   "state": false,
+   "period_ms": 500
+  },
+  "12": {
+   "id": 12,
+   "kind": "Not",
+   "x": 210,
+   "y": 520,
+   "state": false,
+   "period_ms": 500
+  },
+  "13": {
+   "id": 13,
+   "kind": "Not",
+   "x": 210,
+   "y": 640,
+   "state": false,
+   "period_ms": 500
+  },
+  "14": {
+   "id": 14,
+   "kind": "Nand",
+   "x": 350,
+   "y": 530,
+   "state": false,
+   "period_ms": 500
+  },
+  "15": {
+   "id": 15,
+   "kind": "Nand",
+   "x": 350,
+   "y": 630,
+   "state": false,
+   "period_ms": 500
+  },
+  "16": {
+   "id": 16,
+   "kind": "Led",
+   "x": 520,
+   "y": 550,
+   "state": false,
+   "period_ms": 500
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 4,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 5,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 5,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 5,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 8,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 6,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 6,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 9,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 10,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 12,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 11,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 13,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 12,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 14,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 13,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 15,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 14,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 15,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 15,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 14,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 14,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 16,
+    "side": "In",
+    "ix": 0
+   }
+  }
+ ],
+ "next_id": 17,
+ "tick": 0
+}

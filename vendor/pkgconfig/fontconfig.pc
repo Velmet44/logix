@@ -1,0 +1,6 @@
+prefix=/usr
+Name: fontconfig
+Description: Stub for system fontconfig (runtime lib present)
+Version: 2.15.0
+Libs: -L/home/robotics/logix/vendor/lib -lfontconfig
+Cflags: -I/home/robotics/logix/vendor/include

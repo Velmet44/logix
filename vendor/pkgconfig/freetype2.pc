@@ -1,0 +1,6 @@
+prefix=/usr
+Name: FreeType 2
+Description: Stub for system freetype (runtime lib present)
+Version: 26.1.20
+Libs: -L/home/robotics/logix/vendor/lib -lfreetype
+Cflags: -I/home/robotics/logix/vendor/include
