@@ -1083,6 +1083,7 @@ mod tests {
         assert!(q(&c), "latch can still be set after a full cycle");
         let _ = idle;
     }
+}
 
 #[cfg(test)]
 mod ic_tests {

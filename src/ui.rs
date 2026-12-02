@@ -9,14 +9,13 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::circuit::*;
-use crate::circuit::{addr_bits, bits_to_index, compile_ic, ic_size, ic_pin_pos};
+use crate::circuit::{compile_ic, ic_size, ic_pin_pos};
 use crate::theme::*;
 use crate::{CancelPending, ClearCircuit, DuplicateSelection, LoadCircuit, LoadDemo, SaveCircuit, ToggleRun, DeleteSelection, CycleSpeed};
 
 const PALETTE_W: f32 = 148.;
 const TOOLBAR_H: f32 = 46.;
 const STATUS_H: f32 = 26.;
-const PIN_HIT: f32 = 14.;
 
 pub struct LogixApp {
     circuit: Circuit,
@@ -272,13 +271,6 @@ impl LogixApp {
     // ------------------------------------------------------------------
     // Coordinate helpers
     // ------------------------------------------------------------------
-
-    fn canvas_origin(&self) -> Point<Pixels> {
-        self.canvas_bounds
-            .borrow()
-            .map(|b| b.origin)
-            .unwrap_or(point(px(0.), px(0.)))
-    }
 
     /// Window position -> canvas coordinates (pan-relative, unscaled model space).
     fn to_canvas(&self, pos: Point<Pixels>) -> Option<Point<Pixels>> {
@@ -1586,7 +1578,7 @@ impl LogixApp {
                 }
                 Kind::Ic => {
                     // Compiled chip: dark DIP-style body with notch + labels
-                    let (def_name, def_desc, n_in, n_out) = match &c.ic {
+                    let (def_name, _def_desc, n_in, n_out) = match &c.ic {
                         Some(def) => (
                             def.name.clone(),
                             def.description.clone(),
@@ -2718,14 +2710,6 @@ fn clamp_pt(p: Point<Pixels>, bounds: Bounds<Pixels>) -> Point<Pixels> {
         px(f32::from(p.x).clamp(lo_x, hi_x)),
         px(f32::from(p.y).clamp(lo_y, hi_y)),
     )
-}
-
-fn fmt_period(ms: u64) -> String {
-    if ms < 1000 {
-        format!("{ms}ms")
-    } else {
-        format!("{:.1}s", ms as f32 / 1000.)
-    }
 }
 
 pub fn ics_dir() -> std::path::PathBuf {
