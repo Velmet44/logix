@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::circuit::*;
-use crate::circuit::{compile_ic, ic_size, ic_pin_pos};
+use crate::circuit::{addr_bits, bits_to_index, compile_ic, ic_size, ic_pin_pos};
 use crate::theme::*;
 use crate::{CancelPending, ClearCircuit, DuplicateSelection, LoadCircuit, LoadDemo, SaveCircuit, ToggleRun, DeleteSelection, CycleSpeed};
 
@@ -38,6 +38,7 @@ pub struct LogixApp {
     library: Vec<IcDef>,
     dialog: Option<IcDialog>,
     clock_menu: Option<ClockMenu>,
+    matrix_menu: Option<MatrixMenu>,
     last_sim_sig: u64,
     status: SharedString,
     add_offset: usize,
@@ -60,6 +61,12 @@ pub struct IcDialog {
 pub struct ClockMenu {
     pub id: CompId,
     /// Window position of the popup.
+    pub pos: Point<Pixels>,
+    pub typed: String,
+}
+
+pub struct MatrixMenu {
+    pub id: CompId,
     pub pos: Point<Pixels>,
     pub typed: String,
 }
@@ -126,9 +133,14 @@ impl LogixApp {
                 .and_then(|z| z.parse::<f32>().ok())
                 .map(|z| z.clamp(0.1, 3.))
                 .unwrap_or(1.),
-            library: load_ic_library(),
+            library: {
+                let mut v = builtin_ics();
+                v.extend(load_ic_library());
+                v
+            },
             dialog: None,
             clock_menu: None,
+            matrix_menu: None,
             last_sim_sig: 0,
             status,
             add_offset: 0,
@@ -154,6 +166,26 @@ impl LogixApp {
                     typed: String::new(),
                 });
             }
+        }
+
+        // Visual-verification hook: matrix with a pattern + a MUX instance.
+        if std::env::var("LOGIX_MATRIX").is_ok() {
+            let m = app.circuit.add(Kind::Matrix, 700., 420.);
+            app.circuit.resize_matrix(m, 16, 16);
+            if let Some(comp) = app.circuit.components.get_mut(&m) {
+                let w = comp.mx_w as usize;
+                for y in 0..comp.mx_h as usize {
+                    for x in 0..comp.mx_w as usize {
+                        let border = x == 0 || y == 0 || x == w - 1 || y == comp.mx_h as usize - 1;
+                        let diag = x == y || x + y == comp.mx_w as usize - 1;
+                        comp.frame[y * w + x] = border || diag;
+                    }
+                }
+            }
+            if let Some(def) = app.library.iter().find(|d| d.name == "MUX-4:1").cloned() {
+                app.circuit.add_ic(def, 700., 140.);
+            }
+            app.status = "MATRIX/MUX preview loaded".into();
         }
 
         // Simulation loop: fixed-rate ticks while running + periodic autosave.
@@ -362,6 +394,30 @@ impl LogixApp {
             return;
         }
 
+        if let Some(menu) = self.matrix_menu.as_mut() {
+            match key.as_str() {
+                "escape" => {
+                    self.matrix_menu = None;
+                    self.status = "Size menu closed".into();
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    self.apply_matrix_menu(cx);
+                    return;
+                }
+                "backspace" => {
+                    menu.typed.pop();
+                }
+                single if single.chars().count() == 1 && !modifier_combo => {
+                    menu.typed.push_str(&key);
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            cx.notify();
+            return;
+        }
+
         if let Some(menu) = self.clock_menu.as_mut() {
             match key.as_str() {
                 "escape" => {
@@ -453,6 +509,26 @@ impl LogixApp {
             Self::snap((center_x - w / 2.).clamp(24., 4000.)),
             Self::snap((center_y - h / 2.).clamp(24., 4000.)),
         )
+    }
+
+    /// Apply the typed size from the matrix menu.
+    fn apply_matrix_menu(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.matrix_menu.take() {
+            match parse_wxh(&menu.typed) {
+                Some((w, h)) => {
+                    self.circuit.resize_matrix(menu.id, w, h);
+                    self.status = format!("Matrix resized to {}x{}", w, h).into();
+                }
+                None => {
+                    self.status = format!(
+                        "Couldn't parse \"{}\" — try e.g. 32x32 or 8x8",
+                        menu.typed
+                    )
+                    .into();
+                }
+            }
+        }
+        cx.notify();
     }
 
     /// Apply the typed period from the clock menu.
@@ -1433,6 +1509,21 @@ impl LogixApp {
                                 .text_color(col(TEXT)),
                         )
                 }
+                Kind::Matrix => {
+                    // Framebuffer display: pixels painted on a canvas
+                    let frame = c.frame.clone();
+                    let (mw, mh) = (c.mx_w, c.mx_h);
+                    div().size_full().child(
+                        canvas(
+                            move |_, _, _| {},
+                            move |bounds, _, window, _| {
+                                paint_matrix(window, bounds, mw, mh, &frame)
+                            },
+                        )
+                        .absolute()
+                        .inset_0(),
+                    )
+                }
                 k => {
                     // Gates: distinctive-shape symbol painted on a canvas
                     div().size_full().child(
@@ -1488,7 +1579,17 @@ impl LogixApp {
                             .get(&id)
                             .map(|c| c.kind)
                             .unwrap_or(Kind::Led);
-                        if kind == Kind::Clock {
+                        if kind == Kind::Matrix {
+                            let vp = window.viewport_size();
+                            let x = f32::from(ev.position.x).min(f32::from(vp.width) - 210.);
+                            let y = f32::from(ev.position.y).min(f32::from(vp.height) - 230.);
+                            this.matrix_menu = Some(MatrixMenu {
+                                id,
+                                pos: point(px(x.max(0.)), px(y.max(0.))),
+                                typed: String::new(),
+                            });
+                            this.status = "Set the matrix size — Enter applies".into();
+                        } else if kind == Kind::Clock {
                             let vp = window.viewport_size();
                             let x = f32::from(ev.position.x).min(f32::from(vp.width) - 220.);
                             let y = f32::from(ev.position.y).min(f32::from(vp.height) - 250.);
@@ -1526,6 +1627,26 @@ impl LogixApp {
                     ix,
                 };
                 root = root.child(render_pin(ox * zoom, oy * zoom, v, pref, pin_hit, cx));
+            }
+
+            // Matrix: pin labels X0.. / Y0.. / D / W
+            if kind == Kind::Matrix {
+                for ix in 0..c.num_inputs() {
+                    let (_, y) = c.pin_at(PinSide::In, ix);
+                    let label = c.matrix_pin_label(ix);
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(6. * zoom))
+                            .top(px((y * zoom) - 5. * zoom))
+                            .child(
+                                div()
+                                    .child(label)
+                                    .text_size(px((9. * zoom).max(6.)))
+                                    .text_color(alpha(col(DIM), 0.95)),
+                            ),
+                    );
+                }
             }
 
             // IC chips: DIP notch on top + pin labels
@@ -1897,7 +2018,7 @@ mod ui_tests {
         assert_eq!(parse_period_us("2s"), Some(2_000_000));
         assert_eq!(parse_period_us("10hz"), Some(100_000));
         assert_eq!(parse_period_us("2khz"), Some(500));
-        assert_eq!(parse_period_us("1mhz"), Some(1));
+        assert_eq!(parse_period_us("1mhz"), None); // below the 0.1ms floor
         assert_eq!(parse_period_us("abc"), None);
         assert_eq!(parse_period_us(""), None);
         assert_eq!(parse_period_us("0.05ms"), None); // below the 0.1ms floor
@@ -2304,6 +2425,183 @@ fn render_clock_menu(
         )
 }
 
+/// Paints an LED matrix framebuffer.
+fn paint_matrix(
+    window: &mut gpui::Window,
+    bounds: Bounds<Pixels>,
+    w: u32,
+    h: u32,
+    frame: &[bool],
+) {
+    let ox = f32::from(bounds.origin.x);
+    let oy = f32::from(bounds.origin.y);
+    let cell = 10.;
+    let gx = 34.;
+    let gy = (f32::from(bounds.size.height) / 10. - (h as f32 * cell) / 2.).max(14.);
+
+    // Bezel
+    window.paint_quad(gpui::quad(
+        Bounds {
+            origin: point(px(ox + gx - 4.), px(oy + gy - 4.)),
+            size: size(px(w as f32 * cell + 8.), px(h as f32 * cell + 8.)),
+        },
+        px(4.),
+        col(0x0b0e14),
+        px(0.),
+        gpui::transparent_black(),
+        Default::default(),
+    ));
+
+    for y in 0..h as usize {
+        for x in 0..w as usize {
+            let lit = frame.get(y * w as usize + x).copied().unwrap_or(false);
+            window.paint_quad(gpui::quad(
+                Bounds {
+                    origin: point(
+                        px(ox + gx + x as f32 * cell + 1.),
+                        px(oy + gy + y as f32 * cell + 1.),
+                    ),
+                    size: size(px(cell - 2.), px(cell - 2.)),
+                },
+                px(1.),
+                col(if lit { 0x4ade80 } else { 0x101c17 }),
+                px(0.),
+                gpui::transparent_black(),
+                Default::default(),
+            ));
+        }
+    }
+}
+
+fn render_matrix_menu(
+    id: CompId,
+    pos: Point<Pixels>,
+    typed: String,
+    cx: &mut Context<LogixApp>,
+) -> Stateful<Div> {
+    let parsed = parse_wxh(&typed);
+    let presets = [("8x8", (8u32, 8u32)), ("16x16", (16, 16)), ("32x32", (32, 32)), ("64x64", (64, 64)), ("8x32", (8, 32)), ("32x8", (32, 8))];
+
+    div()
+        .id("matrix-menu")
+        .absolute()
+        .left(pos.x)
+        .top(pos.y)
+        .w(px(200.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .bg(col(PANEL_2))
+        .border_1()
+        .border_color(col(BORDER))
+        .shadow_xl()
+        .child(
+            div()
+                .child("MATRIX SIZE")
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(col(ACCENT)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(3.))
+                .children(presets.into_iter().map(|(label, (w, h))| {
+                    div()
+                        .id(("mx-preset", w as usize * 100 + h as usize))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .text_color(col(TEXT))
+                        .bg(alpha(col(0xffffff), 0.07))
+                        .hover(|st| st.bg(alpha(col(0xffffff), 0.16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.circuit.resize_matrix(id, w, h);
+                            this.matrix_menu = None;
+                            this.status = format!("Matrix resized to {}x{}", w, h).into();
+                            cx.notify();
+                        }))
+                        .child(label)
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .child("CUSTOM (WxH, max 64)")
+                        .text_size(px(9.))
+                        .text_color(alpha(col(DIM), 0.9)),
+                )
+                .child(
+                    div()
+                        .id("mx-custom")
+                        .px_2()
+                        .py(px(4.))
+                        .rounded_sm()
+                        .bg(col(0x0d1117))
+                        .border_1()
+                        .border_color(col(ACCENT))
+                        .child(
+                            div()
+                                .child(if typed.is_empty() {
+                                    "type a size…".to_string()
+                                } else {
+                                    format!("{}▏", typed)
+                                })
+                                .text_size(px(12.5))
+                                .text_color(col(if typed.is_empty() { DIM } else { TEXT })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .child(match parsed {
+                    Some((w, h)) => format!(
+                        "= {}x{} ({} pixels)",
+                        w,
+                        h,
+                        w * h
+                    ),
+                    None => "e.g. 32x32 · 8x8".to_string(),
+                })
+                .text_size(px(10.))
+                .text_color(if parsed.is_some() {
+                    col(HIGH)
+                } else {
+                    alpha(col(DIM), 0.8)
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .justify_end()
+                .child(
+                    div()
+                        .id("mx-apply")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(col(BG))
+                        .bg(col(HIGH))
+                        .hover(|st| st.bg(alpha(col(HIGH), 0.85)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.apply_matrix_menu(cx)))
+                        .child("APPLY"),
+                ),
+        )
+}
+
 fn clamp_pt(p: Point<Pixels>, bounds: Bounds<Pixels>) -> Point<Pixels> {
     let m = 4.;
     let lo_x = f32::from(bounds.origin.x) - m;
@@ -2454,6 +2752,23 @@ fn hz_string(us: u64) -> String {
     }
 }
 
+/// Parse "32x32" / "16,8" / "8 8" into (w, h), clamped 1..=64.
+pub fn parse_wxh(text: &str) -> Option<(u32, u32)> {
+    let t: String = text
+        .trim()
+        .to_lowercase()
+        .chars()
+        .map(|c| if c.is_ascii_alphanumeric() { c } else { ' ' })
+        .collect();
+    let mut nums = t.split_whitespace().filter_map(|n| n.parse::<u32>().ok());
+    let w = nums.next()?;
+    let h = nums.next().unwrap_or(w);
+    if w == 0 || h == 0 || w > 64 || h > 64 {
+        return None;
+    }
+    Some((w, h))
+}
+
 fn default_circuit_path() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .map(|h| std::path::PathBuf::from(h).join("logix-circuit.json"))
@@ -2552,6 +2867,12 @@ impl Render for LogixApp {
                     .as_ref()
                     .map(|m| (m.id, m.pos, m.typed.clone())),
                 |root, (id, pos, typed)| root.child(render_clock_menu(id, pos, typed, cx)),
+            )
+            .when_some(
+                self.matrix_menu
+                    .as_ref()
+                    .map(|m| (m.id, m.pos, m.typed.clone())),
+                |root, (id, pos, typed)| root.child(render_matrix_menu(id, pos, typed, cx)),
             )
     }
 }

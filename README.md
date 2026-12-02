@@ -27,6 +27,11 @@ framework behind Zed).
   described chip whose pins are just its INPUT/BUTTONs and LEDs. ICs are saved
   to `~/.logix/ics/<name>.json` and appear in the palette's IC LIBRARY on the
   next launch. ICs nest inside other ICs.
+- **LED matrix display** — addressable framebuffer output: X/Y address bits,
+  DATA and WRITE pins; the image persists until rewritten. Right-click to
+  resize to any WxH up to 64x64 (`32x32`, `8x8`, …).
+- **Built-in multiplexer ICs** — MUX-2:1, MUX-4:1 and MUX-8:1 in the IC
+  library, compiled from real gates (S0 is the LSB).
 - **Custom clock speeds** — right-click a CLOCK to open a speed menu with
   presets from 0.1 ms to 5 s, or type any period/frequency
   (`0.1ms`, `250us`, `10hz`, `2khz`…). Periods faster than the simulation

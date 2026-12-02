@@ -32,6 +32,7 @@ pub fn kind_color(kind: crate::circuit::Kind) -> Hsla {
         crate::circuit::Kind::Xor => 0x2dd4bf,
         crate::circuit::Kind::Xnor => 0x5eead4,
         crate::circuit::Kind::Ic => 0xd29922,
+        crate::circuit::Kind::Matrix => 0x34d399,
     };
     rgb(raw).into()
 }

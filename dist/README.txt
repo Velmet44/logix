@@ -19,4 +19,6 @@ QUICK CONTROLS
   - Wheel zooms around the cursor, + / - / 1:1 / FIT buttons in the toolbar
   - SPACE run/pause, DEL delete selection, ESC cancel, D duplicate, F fit
   - Ctrl+S save, Ctrl+O load, DEMO loads a sample circuit
+  - LED MATRIX: X/Y address + DATA + WRITE pins; right-click to resize (max 64x64)
+  - MUX-2:1 / MUX-4:1 / MUX-8:1 in the IC library; MAKE IC compiles your own
   - Circuits autosave to %USERPROFILE%\.logix\autosave.json
