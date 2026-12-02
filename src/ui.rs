@@ -2,7 +2,7 @@
 use gpui::{
     canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, Context, Div, FocusHandle,
     FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, Render, SharedString, Stateful, Window,
+    Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, Stateful, Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
@@ -29,6 +29,7 @@ pub struct LogixApp {
     pan: Point<Pixels>,
     running: bool,
     tick_ms: u64,
+    zoom: f32,
     status: SharedString,
     add_offset: usize,
     last_notify: std::time::Instant,
@@ -97,6 +98,11 @@ impl LogixApp {
             pan: point(px(0.), px(0.)),
             running: true,
             tick_ms: 80,
+            zoom: std::env::var("LOGIX_ZOOM")
+                .ok()
+                .and_then(|z| z.parse::<f32>().ok())
+                .map(|z| z.clamp(0.3, 3.))
+                .unwrap_or(1.),
             status,
             add_offset: 0,
             last_notify: std::time::Instant::now(),
@@ -162,10 +168,11 @@ impl LogixApp {
             .unwrap_or(point(px(0.), px(0.)))
     }
 
-    /// Window position -> canvas coordinates (pan-relative).
+    /// Window position -> canvas coordinates (pan-relative, unscaled model space).
     fn to_canvas(&self, pos: Point<Pixels>) -> Option<Point<Pixels>> {
         let b = (*self.canvas_bounds.borrow())?;
-        Some(pos - b.origin - self.pan)
+        let c = pos - b.origin - self.pan;
+        Some(point(px(f32::from(c.x) / self.zoom), px(f32::from(c.y) / self.zoom)))
     }
 
     /// Canvas coordinates -> window position.
@@ -173,7 +180,52 @@ impl LogixApp {
     /// relative to the container, so for element positioning we only need the
     /// pan offset here.
     fn element_pos(&self, p: Point<Pixels>) -> Point<Pixels> {
-        self.pan + p
+        point(
+            px(f32::from(self.pan.x) + f32::from(p.x) * self.zoom),
+            px(f32::from(self.pan.y) + f32::from(p.y) * self.zoom),
+        )
+    }
+
+    /// Zoom by a multiplicative factor, keeping `mouse` (or the canvas centre)
+    /// stationary on screen.
+    fn zoom_at(&mut self, factor: f32, mouse: Option<Point<Pixels>>, cx: &mut Context<Self>) {
+        let new_zoom = (self.zoom * factor).clamp(0.3, 3.0);
+        if (new_zoom - self.zoom).abs() < f32::EPSILON {
+            return;
+        }
+        if let Some(b) = *self.canvas_bounds.borrow() {
+            let window_pos = mouse.unwrap_or_else(|| {
+                point(
+                    px(f32::from(b.origin.x) + f32::from(b.size.width) / 2.),
+                    px(f32::from(b.origin.y) + f32::from(b.size.height) / 2.),
+                )
+            });
+            if let Some(c) = self.to_canvas(window_pos) {
+                // Keep the canvas point under the cursor fixed:
+                // pan' + c*zoom' = pan + c*zoom  =>  pan' = pan + c*(zoom - zoom')
+                self.pan.x = px(
+                    (f32::from(self.pan.x) + f32::from(c.x) * (self.zoom - new_zoom)).clamp(-4000., 4000.),
+                );
+                self.pan.y = px(
+                    (f32::from(self.pan.y) + f32::from(c.y) * (self.zoom - new_zoom)).clamp(-4000., 4000.),
+                );
+            }
+        }
+        self.zoom = new_zoom;
+        self.status = format!("Zoom: {}%", (self.zoom * 100.) as i32).into();
+        cx.notify();
+    }
+
+    fn canvas_scroll(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        let dy = match ev.delta {
+            ScrollDelta::Pixels(p) => f32::from(p.y),
+            ScrollDelta::Lines(l) => l.y,
+        };
+        if dy == 0. {
+            return;
+        }
+        let factor = if dy > 0. { 1.15 } else { 1. / 1.15 };
+        self.zoom_at(factor, Some(ev.position), cx);
     }
 
     fn snap(v: f32) -> f32 {
@@ -495,8 +547,8 @@ impl LogixApp {
             .borrow()
             .map(|b| b.size)
             .unwrap_or(size(px(800.), px(600.)));
-        let center_x = f32::from(b.width) / 2. - f32::from(self.pan.x);
-        let center_y = f32::from(b.height) / 2. - f32::from(self.pan.y);
+        let center_x = (f32::from(b.width) / 2. - f32::from(self.pan.x)) / self.zoom;
+        let center_y = (f32::from(b.height) / 2. - f32::from(self.pan.y)) / self.zoom;
         let jitter = (self.add_offset % 5) as f32 * 24.;
         self.add_offset += 1;
         let x = Self::snap((center_x - w / 2.).clamp(24., 4000.) + jitter - 48.);
@@ -779,6 +831,19 @@ impl LogixApp {
                 this.do_cycle_speed(cx);
             }))
             .child(div().w_2())
+            .child(self.tool_button("btn-zin", "+", ButtonStyle::Default, cx, |this, cx| {
+                this.zoom_at(1.25, None, cx);
+            }))
+            .child(self.tool_button("btn-zout", "-", ButtonStyle::Default, cx, |this, cx| {
+                this.zoom_at(1. / 1.25, None, cx);
+            }))
+            .child(self.tool_button("btn-z1", "1:1", ButtonStyle::Default, cx, |this, cx| {
+                this.zoom = 1.;
+                this.pan = point(px(0.), px(0.));
+                this.status = "Zoom reset".into();
+                cx.notify();
+            }))
+            .child(div().w_2())
             .child(self.tool_button("btn-demo", "DEMO", ButtonStyle::Default, cx, |this, cx| {
                 this.do_load_demo(cx);
             }))
@@ -879,7 +944,9 @@ impl LogixApp {
         for c in comps {
             let id = c.id;
             let kind = c.kind;
+            let zoom = self.zoom;
             let (w, h) = kind_size(kind);
+            let pin_hit = (14. * zoom).clamp(8., 18.);
             let is_sel = self.selected == Some(id);
             let color = kind_color(kind);
             let is_dragging = self.dragging.as_ref().map(|d| d.id == id).unwrap_or(false);
@@ -899,14 +966,14 @@ impl LogixApp {
                         .child(
                             div()
                                 .child(if on { "1" } else { "0" })
-                                .text_size(px(17.))
+                                .text_size(px((17. * zoom).max(7.)))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(col(if on { HIGH } else { LOW })),
                         )
                         .child(
                             div()
                                 .child("IN")
-                                .text_size(px(8.))
+                                .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
                 }
@@ -921,7 +988,7 @@ impl LogixApp {
                         .gap(px(2.))
                         .child(
                             div()
-                                .size(px(22.))
+                                .size(px(22. * zoom))
                                 .rounded_full()
                                 .bg(col(if on { HIGH } else { LOW }))
                                 .border_2()
@@ -930,7 +997,7 @@ impl LogixApp {
                         .child(
                             div()
                                 .child("LED")
-                                .text_size(px(8.))
+                                .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
                 }
@@ -946,14 +1013,14 @@ impl LogixApp {
                         .child(
                             div()
                                 .child("~")
-                                .text_size(px(17.))
+                                .text_size(px((17. * zoom).max(7.)))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(col(if on { HIGH } else { LOW })),
                         )
                         .child(
                             div()
                                 .child(fmt_period(c.period_ms))
-                                .text_size(px(8.))
+                                .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
                 }
@@ -968,7 +1035,7 @@ impl LogixApp {
                         .gap(px(1.))
                         .child(
                             div()
-                                .size(px(20.))
+                                .size(px(20. * zoom))
                                 .rounded_full()
                                 .bg(col(if on { HIGH } else { LOW }))
                                 .border_2()
@@ -977,7 +1044,7 @@ impl LogixApp {
                         .child(
                             div()
                                 .child("BTN")
-                                .text_size(px(8.))
+                                .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
                 }
@@ -991,7 +1058,7 @@ impl LogixApp {
                     div().size_full().child(
                         canvas(
                             move |_, _, _| {},
-                            move |bounds, _, window, _| paint_seg_display(window, bounds, bits),
+                            move |bounds, _, window, _| paint_seg_display(window, bounds, bits, zoom),
                         )
                         .absolute()
                         .inset_0(),
@@ -1002,7 +1069,7 @@ impl LogixApp {
                     div().size_full().child(
                         canvas(
                             move |_, _, _| {},
-                            move |bounds, _, window, _| paint_gate_symbol(window, bounds, k, color, 1.0),
+                            move |bounds, _, window, _| paint_gate_symbol(window, bounds, k, color, zoom),
                         )
                         .absolute()
                         .inset_0(),
@@ -1015,8 +1082,8 @@ impl LogixApp {
                 .absolute()
                 .left(element_pos.x)
                 .top(element_pos.y)
-                .w(px(w))
-                .h(px(h))
+                .w(px(w * zoom))
+                .h(px(h * zoom))
                 .cursor(if kind == Kind::Input || kind == Kind::Clock {
                     gpui::CursorStyle::PointingHand
                 } else {
@@ -1060,7 +1127,7 @@ impl LogixApp {
                     side: PinSide::In,
                     ix,
                 };
-                root = root.child(render_pin(ox, oy, v, pref, cx));
+                root = root.child(render_pin(ox * zoom, oy * zoom, v, pref, pin_hit, cx));
             }
             // Output pins (right side)
             for ix in 0..kind.outputs() {
@@ -1071,7 +1138,7 @@ impl LogixApp {
                     side: PinSide::Out,
                     ix,
                 };
-                root = root.child(render_pin(ox, oy, v, pref, cx));
+                root = root.child(render_pin(ox * zoom, oy * zoom, v, pref, pin_hit, cx));
             }
 
             out.push(root.into_any_element());
@@ -1099,10 +1166,11 @@ impl LogixApp {
             .child(
                 div()
                     .child(format!(
-                        "tick #{}  ·  {} components  ·  {} wires",
+                        "tick #{}  ·  {} components  ·  {} wires  ·  zoom {}%",
                         self.circuit.tick,
                         self.circuit.components.len(),
-                        self.circuit.wires.len()
+                        self.circuit.wires.len(),
+                        (self.zoom * 100.) as i32
                     ))
                     .text_size(px(11.))
                     .text_color(alpha(col(DIM), 0.7)),
@@ -1116,18 +1184,20 @@ impl LogixApp {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn render_pin(
     ox: f32,
     oy: f32,
     v: bool,
     pref: PinRef,
+    hit: f32,
     cx: &mut Context<LogixApp>,
 ) -> Div {
     div()
         .absolute()
-        .left(px(ox - PIN_HIT / 2.))
-        .top(px(oy - PIN_HIT / 2.))
-        .size(px(PIN_HIT))
+        .left(px(ox - hit / 2.))
+        .top(px(oy - hit / 2.))
+        .size(px(hit))
         .rounded_full()
         .bg(col(if v { HIGH } else { LOW }))
         .border_1()
@@ -1147,11 +1217,12 @@ fn paint_scene(
     window: &mut gpui::Window,
     bounds: Bounds<Pixels>,
     pan: Point<Pixels>,
+    zoom: f32,
     wires: Vec<WireGeom>,
     pending: Option<(Point<Pixels>, Point<Pixels>)>,
 ) {
     // Grid lines (window coordinates)
-    let step = 40.;
+    let step = 40. * zoom;
     let x0 = f32::from(bounds.origin.x);
     let y0 = f32::from(bounds.origin.y);
     let nx = (f32::from(bounds.size.width) / step).ceil() as i32;
@@ -1177,17 +1248,22 @@ fn paint_scene(
         ));
     }
 
-    // canvas coords -> window coords
-    let win = |p: Point<Pixels>| point(px(f32::from(p.x) + f32::from(pan.x) + x0), px(f32::from(p.y) + f32::from(pan.y) + y0));
+    // canvas coords (model space) -> window coords
+    let win = |p: Point<Pixels>| {
+        point(
+            px(f32::from(p.x) * zoom + f32::from(pan.x) + x0),
+            px(f32::from(p.y) * zoom + f32::from(pan.y) + y0),
+        )
+    };
 
     // Wires as S-curves
     for w in wires {
         let a = clamp_pt(win(w.p0), bounds);
         let b = clamp_pt(win(w.p1), bounds);
-        let dx = (f32::from(b.x - a.x) * 0.45).max(24.);
+        let dx = (f32::from(b.x - a.x) * 0.45).max(24. * zoom);
         let m = point(px(f32::from(a.x) + dx.max(0.)), px((f32::from(a.y) + f32::from(b.y)) * 0.5));
         let color = col(if w.hi { HIGH } else { 0x526180 });
-        let mut pb = PathBuilder::stroke(px(2.));
+        let mut pb = PathBuilder::stroke(px((2. * zoom).max(1.2)));
         pb.move_to(a);
         pb.curve_to(m, point(px(f32::from(a.x) + dx), px(f32::from(a.y))));
         pb.curve_to(b, point(px(f32::from(b.x) - dx), px(f32::from(b.y))));
@@ -1211,10 +1287,11 @@ fn paint_scene(
             window.paint_path(path, col(ACCENT));
         }
         // endpoint marker
+        let msize = 6. * zoom;
         window.paint_quad(fill(
             Bounds {
-                origin: b - point(px(3.), px(3.)),
-                size: size(px(6.), px(6.)),
+                origin: b - point(px(msize / 2.), px(msize / 2.)),
+                size: size(px(msize), px(msize)),
             },
             col(ACCENT),
         ));
@@ -1338,7 +1415,12 @@ fn paint_gate_symbol(
 }
 
 /// Draws a 7-segment hex display fed by 4 input bits.
-fn paint_seg_display(window: &mut gpui::Window, bounds: Bounds<Pixels>, bits: [bool; 4]) {
+fn paint_seg_display(
+    window: &mut gpui::Window,
+    bounds: Bounds<Pixels>,
+    bits: [bool; 4],
+    scale: f32,
+) {
     use crate::circuit::{seg_value, SEG_PATTERNS};
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
@@ -1348,10 +1430,10 @@ fn paint_seg_display(window: &mut gpui::Window, bounds: Bounds<Pixels>, bits: [b
     // Bezel
     window.paint_quad(gpui::quad(
         Bounds {
-            origin: point(px(ox + 16.), px(oy + 8.)),
-            size: size(px(48.), px(96.)),
+            origin: point(px(ox + 16. * scale), px(oy + 8. * scale)),
+            size: size(px(48. * scale), px(96. * scale)),
         },
-        px(6.),
+        px(6. * scale),
         col(0x0b0e14),
         px(0.),
         gpui::transparent_black(),
@@ -1372,10 +1454,10 @@ fn paint_seg_display(window: &mut gpui::Window, bounds: Bounds<Pixels>, bits: [b
         let lit = mask & (1 << bit) != 0;
         window.paint_quad(gpui::quad(
             Bounds {
-                origin: point(px(ox + x), px(oy + y)),
-                size: size(px(w), px(h)),
+                origin: point(px(ox + x * scale), px(oy + y * scale)),
+                size: size(px(w * scale), px(h * scale)),
             },
-            px(2.),
+            px(2. * scale),
             col(if lit { 0xff5555 } else { 0x3a1518 }),
             px(0.),
             gpui::transparent_black(),
@@ -1440,6 +1522,7 @@ impl Render for LogixApp {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let bounds_rc = self.canvas_bounds.clone();
         let pan = self.pan;
+        let zoom = self.zoom;
         // Wire geometry is in canvas coordinates; paint_scene converts to
         // window coordinates (bounds.origin + pan + canvas coords).
         let wires = self.wire_geoms();
@@ -1456,7 +1539,7 @@ impl Render for LogixApp {
             },
             move |bounds, _, window, _| {
                 let _ = bounds;
-                paint_scene(window, bounds, pan, wires, pending);
+                paint_scene(window, bounds, pan, zoom, wires, pending);
             },
         )
         .absolute()
@@ -1508,7 +1591,8 @@ impl Render for LogixApp {
                             .on_mouse_up(
                                 MouseButton::Left,
                                 cx.listener(Self::canvas_mouse_up),
-                            ),
+                            )
+                            .on_scroll_wheel(cx.listener(Self::canvas_scroll)),
                     ),
             )
             .child(status_bar)
