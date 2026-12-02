@@ -40,6 +40,8 @@ pub enum Kind {
     Nor,
     Xor,
     Xnor,
+    /// A compiled integrated circuit — defined by its `Component::ic` payload.
+    Ic,
 }
 
 pub const ALL_KINDS: [Kind; 12] = [
@@ -72,6 +74,7 @@ impl Kind {
             Kind::Nor => "NOR",
             Kind::Xor => "XOR",
             Kind::Xnor => "XNOR",
+            Kind::Ic => "IC",
         }
     }
 
@@ -80,13 +83,13 @@ impl Kind {
             Kind::Led | Kind::Not => 1,
             Kind::Seg => 4,
             Kind::And | Kind::Or | Kind::Nand | Kind::Nor | Kind::Xor | Kind::Xnor => 2,
-            Kind::Input | Kind::Button | Kind::Clock => 0,
+            Kind::Input | Kind::Button | Kind::Clock | Kind::Ic => 0,
         }
     }
 
     pub fn outputs(self) -> usize {
         match self {
-            Kind::Led | Kind::Seg => 0,
+            Kind::Led | Kind::Seg | Kind::Ic => 0,
             Kind::Input | Kind::Button | Kind::Clock | Kind::And | Kind::Or | Kind::Not
             | Kind::Nand | Kind::Nor | Kind::Xor | Kind::Xnor => 1,
         }
@@ -191,6 +194,53 @@ pub struct Component {
     /// Live output pin value (simulation state).
     #[serde(skip)]
     pub out: bool,
+    /// For Kind::Ic: the compiled definition (serialized with the circuit).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ic: Option<Box<IcDef>>,
+    /// For Kind::Ic: the live working copy of the inner circuit.
+    #[serde(skip)]
+    pub inner: Circuit,
+    /// For Kind::Ic: live values of the (possibly multiple) output pins.
+    #[serde(skip)]
+    pub outs: Vec<bool>,
+}
+
+impl Component {
+    pub fn num_inputs(&self) -> usize {
+        match &self.ic {
+            Some(ic) => ic.num_inputs(),
+            None => self.kind.inputs(),
+        }
+    }
+
+    pub fn num_outputs(&self) -> usize {
+        match &self.ic {
+            Some(ic) => ic.num_outputs(),
+            None => self.kind.outputs(),
+        }
+    }
+
+    pub fn size(&self) -> (f32, f32) {
+        match &self.ic {
+            Some(ic) => ic_size(ic),
+            None => kind_size(self.kind),
+        }
+    }
+
+    /// Centre of a pin relative to the component's top-left corner.
+    pub fn pin_at(&self, side: PinSide, ix: usize) -> (f32, f32) {
+        match &self.ic {
+            Some(ic) => ic_pin_pos(ic, side, ix),
+            None => pin_pos(self.kind, side, ix),
+        }
+    }
+
+    pub fn label(&self) -> String {
+        match &self.ic {
+            Some(ic) => ic.name.clone(),
+            None => self.kind.name().to_string(),
+        }
+    }
 }
 
 fn default_period() -> u64 {
@@ -203,13 +253,108 @@ pub struct Wire {
     pub to: PinRef,
 }
 
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct Circuit {
     pub components: BTreeMap<CompId, Component>,
     pub wires: Vec<Wire>,
     pub next_id: CompId,
     #[serde(default)]
     pub tick: u64,
+}
+
+/// A compiled integrated circuit: the sub-circuit becomes a black box whose
+/// only visible interface are its INPUT/BUTTON components (as input pins) and
+/// LED components (as output pins).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IcDef {
+    pub name: String,
+    pub description: String,
+    /// Components inside `inner` that act as input pins, in pin order.
+    pub input_ids: Vec<CompId>,
+    /// Components inside `inner` that act as output pins, in pin order.
+    pub output_ids: Vec<CompId>,
+    pub input_labels: Vec<String>,
+    pub output_labels: Vec<String>,
+    /// The compiled sub-circuit (template for live working copies).
+    pub inner: Box<Circuit>,
+}
+
+impl IcDef {
+    pub fn num_inputs(&self) -> usize {
+        self.input_ids.len()
+    }
+
+    pub fn num_outputs(&self) -> usize {
+        self.output_ids.len()
+    }
+}
+
+/// External size of an IC body given its pin counts.
+pub fn ic_size(ic: &IcDef) -> (f32, f32) {
+    let n = ic.num_inputs().max(ic.num_outputs()) as f32;
+    (100., (30. * n + 20.).max(80.))
+}
+
+/// Centre of an IC pin relative to the body top-left.
+pub fn ic_pin_pos(ic: &IcDef, side: PinSide, ix: usize) -> (f32, f32) {
+    let (w, h) = ic_size(ic);
+    let n = match side {
+        PinSide::In => ic.num_inputs(),
+        PinSide::Out => ic.num_outputs(),
+    } as f32;
+    let y = h * (ix as f32 + 1.) / (n + 1.);
+    match side {
+        PinSide::In => (0., y),
+        PinSide::Out => (w, y),
+    }
+}
+
+/// Compile a circuit into an IC definition. INPUT/BUTTON components become
+/// input pins (ordered top-to-bottom, then left-to-right); LEDs become
+/// output pins.
+pub fn compile_ic(inner: Circuit, name: String, description: String) -> Result<IcDef, String> {
+    let mut inputs: Vec<&Component> = inner
+        .components
+        .values()
+        .filter(|c| matches!(c.kind, Kind::Input | Kind::Button))
+        .collect();
+    if inputs.is_empty() {
+        return Err("Add at least one INPUT or BUTTON — they become the IC's input pins".into());
+    }
+    inputs.sort_by_key(|c| ((c.y / 8.) as i32, (c.x / 8.) as i32));
+
+    let mut outputs: Vec<&Component> = inner
+        .components
+        .values()
+        .filter(|c| c.kind == Kind::Led)
+        .collect();
+    if outputs.is_empty() {
+        return Err("Add at least one LED — it becomes an output pin of the IC".into());
+    }
+    outputs.sort_by_key(|c| ((c.y / 8.) as i32, (c.x / 8.) as i32));
+
+    let mut input_ids = Vec::new();
+    let mut input_labels = Vec::new();
+    for (i, c) in inputs.iter().enumerate() {
+        input_ids.push(c.id);
+        input_labels.push(format!("I{}", i + 1));
+    }
+    let mut output_ids = Vec::new();
+    let mut output_labels = Vec::new();
+    for (i, c) in outputs.iter().enumerate() {
+        output_ids.push(c.id);
+        output_labels.push(format!("O{}", i + 1));
+    }
+
+    Ok(IcDef {
+        name,
+        description,
+        input_ids,
+        output_ids,
+        input_labels,
+        output_labels,
+        inner: Box::new(inner),
+    })
 }
 
 pub fn out_pin(comp: CompId) -> PinRef {
@@ -251,6 +396,40 @@ impl Circuit {
             acc_ms: 0,
             inputs: vec![false; kind.inputs()],
             out: false,
+            ic: None,
+            inner: Circuit::empty(),
+            outs: Vec::new(),
+        };
+        self.components.insert(id, comp);
+        id
+    }
+
+    /// Place an instance of a compiled IC.
+    pub fn add_ic(&mut self, def: IcDef, x: f32, y: f32) -> CompId {
+        let id = self.next_id;
+        self.next_id += 1;
+        let n_in = def.num_inputs();
+        let n_out = def.num_outputs();
+        let mut inner = def.inner.as_ref().clone();
+        inner.rebuild_sim_state();
+        for &cid in &def.input_ids {
+            if let Some(bc) = inner.components.get_mut(&cid) {
+                bc.state = false;
+            }
+        }
+        let comp = Component {
+            id,
+            kind: Kind::Ic,
+            x,
+            y,
+            state: false,
+            period_ms: 500,
+            acc_ms: 0,
+            inputs: vec![false; n_in],
+            out: false,
+            ic: Some(Box::new(def)),
+            inner,
+            outs: vec![false; n_out],
         };
         self.components.insert(id, comp);
         id
@@ -273,7 +452,7 @@ impl Circuit {
         if from.side != PinSide::Out || to.side != PinSide::In {
             return Err("Wire must go from an output pin to an input pin".into());
         }
-        if from.ix >= fc.kind.outputs() || to.ix >= tc.kind.inputs() {
+        if from.ix >= fc.num_outputs() || to.ix >= tc.num_inputs() {
             return Err("Pin does not exist".into());
         }
         self.wires.retain(|w| w.to != to);
@@ -348,6 +527,31 @@ impl Circuit {
         // Re-evaluate outputs from inputs.
         for c in self.components.values_mut() {
             match c.kind {
+                Kind::Ic => {
+                    // Drive the inner boundary inputs from this tick's inputs,
+                    // step the sub-circuit, then latch its LEDs as outputs.
+                    let (input_ids, output_ids) = match &c.ic {
+                        Some(def) => (def.input_ids.clone(), def.output_ids.clone()),
+                        None => (Vec::new(), Vec::new()),
+                    };
+                    for (i, &cid) in input_ids.iter().enumerate() {
+                        if let Some(bc) = c.inner.components.get_mut(&cid) {
+                            bc.state = c.inputs.get(i).copied().unwrap_or(false);
+                        }
+                    }
+                    c.inner.tick(dt_ms);
+                    for (i, &cid) in output_ids.iter().enumerate() {
+                        let v = c
+                            .inner
+                            .components
+                            .get(&cid)
+                            .and_then(|oc| oc.inputs.first().copied())
+                            .unwrap_or(false);
+                        if i < c.outs.len() {
+                            c.outs[i] = v;
+                        }
+                    }
+                }
                 k if k.is_gate() => c.out = c.kind.eval(&c.inputs),
                 k if k.is_stateful() => c.out = c.state,
                 _ => {}
@@ -358,9 +562,23 @@ impl Circuit {
     /// Rebuild transient simulation state after loading from disk.
     pub fn rebuild_sim_state(&mut self) {
         for c in self.components.values_mut() {
-            c.inputs = vec![false; c.kind.inputs()];
             c.acc_ms = 0;
-            c.out = if c.kind.is_stateful() { c.state } else { false };
+            if let Some(def) = &c.ic {
+                c.inputs = vec![false; def.num_inputs()];
+                c.outs = vec![false; def.num_outputs()];
+                c.out = false;
+                c.inner = def.inner.as_ref().clone();
+                c.inner.rebuild_sim_state();
+                for &cid in &def.input_ids {
+                    if let Some(bc) = c.inner.components.get_mut(&cid) {
+                        bc.state = false;
+                    }
+                }
+            } else {
+                c.inputs = vec![false; c.kind.inputs()];
+                c.outs.clear();
+                c.out = if c.kind.is_stateful() { c.state } else { false };
+            }
         }
     }
 
