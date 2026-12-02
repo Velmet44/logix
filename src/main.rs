@@ -29,14 +29,14 @@ pub fn main() {
     let demo = std::env::args().any(|a| a == "--demo");
     Application::new().run(move |cx| {
         cx.bind_keys([
-            KeyBinding::new("backspace", DeleteSelection, None),
-            KeyBinding::new("delete", DeleteSelection, None),
-            KeyBinding::new("escape", CancelPending, None),
-            KeyBinding::new("ctrl-s", SaveCircuit, None),
-            KeyBinding::new("ctrl-o", LoadCircuit, None),
-            KeyBinding::new("space", ToggleRun, None),
-            KeyBinding::new("ctrl-d", LoadDemo, None),
-            KeyBinding::new("d", DuplicateSelection, None),
+            KeyBinding::new("backspace", DeleteSelection, Some("Logix")),
+            KeyBinding::new("delete", DeleteSelection, Some("Logix")),
+            KeyBinding::new("escape", CancelPending, Some("Logix")),
+            KeyBinding::new("ctrl-s", SaveCircuit, Some("Logix")),
+            KeyBinding::new("ctrl-o", LoadCircuit, Some("Logix")),
+            KeyBinding::new("space", ToggleRun, Some("Logix")),
+            KeyBinding::new("ctrl-d", LoadDemo, Some("Logix")),
+            KeyBinding::new("d", DuplicateSelection, Some("Logix")),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);

@@ -93,7 +93,7 @@ enum ButtonStyle {
 }
 
 impl LogixApp {
-    pub fn new(demo: bool, _window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let canvas_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
 
@@ -114,6 +114,8 @@ impl LogixApp {
         };
 
         let autosave_json = serde_json::to_string(&circuit).unwrap_or_default();
+
+        window.focus(&focus_handle);
 
         let mut app = LogixApp {
             circuit,
@@ -637,15 +639,15 @@ impl LogixApp {
             let nx = Self::snap(f32::from((c - d.grab).x));
             let ny = Self::snap(f32::from((c - d.grab).y));
             if let Some(comp) = self.circuit.components.get_mut(&d.id) {
-                comp.x = nx.clamp(-2000., 4000.);
-                comp.y = ny.clamp(-2000., 4000.);
+                comp.x = nx.clamp(-8000., 8000.);
+                comp.y = ny.clamp(-8000., 8000.);
             }
-        } else if let Some(start) = self.panning_from {
-            let dx = f32::from(c.x - start.x);
-            let dy = f32::from(c.y - start.y);
-            self.pan.x = px((f32::from(self.pan.x) + dx).clamp(-3000., 3000.));
-            self.pan.y = px((f32::from(self.pan.y) + dy).clamp(-3000., 3000.));
-            self.panning_from = Some(c);
+        } else if let Some(start_pos) = self.panning_from {
+            // Pan 1:1 in screen pixels — completely independent of zoom.
+            let dx = f32::from(ev.position.x - start_pos.x);
+            let dy = f32::from(ev.position.y - start_pos.y);
+            self.pan.x = px((f32::from(self.panning_start_pan.x) + dx).clamp(-8000., 8000.));
+            self.pan.y = px((f32::from(self.panning_start_pan.y) + dy).clamp(-8000., 8000.));
         } else if self.pending_from.is_some() {
             self.pending_end = c;
         }
@@ -1517,7 +1519,7 @@ impl LogixApp {
                         canvas(
                             move |_, _, _| {},
                             move |bounds, _, window, _| {
-                                paint_matrix(window, bounds, mw, mh, &frame)
+                                paint_matrix(window, bounds, mw, mh, &frame, zoom)
                             },
                         )
                         .absolute()
@@ -2432,20 +2434,22 @@ fn paint_matrix(
     w: u32,
     h: u32,
     frame: &[bool],
+    zoom: f32,
 ) {
     let ox = f32::from(bounds.origin.x);
     let oy = f32::from(bounds.origin.y);
-    let cell = 10.;
-    let gx = 34.;
-    let gy = (f32::from(bounds.size.height) / 10. - (h as f32 * cell) / 2.).max(14.);
+    let cell = 10. * zoom;
+    let gx = 34. * zoom;
+    // Centre the grid vertically inside the (already zoomed) body bounds.
+    let gy = (f32::from(bounds.size.height) - h as f32 * cell) / 2.;
 
     // Bezel
     window.paint_quad(gpui::quad(
         Bounds {
-            origin: point(px(ox + gx - 4.), px(oy + gy - 4.)),
-            size: size(px(w as f32 * cell + 8.), px(h as f32 * cell + 8.)),
+            origin: point(px(ox + gx - 4. * zoom), px(oy + gy - 4. * zoom)),
+            size: size(px(w as f32 * cell + 8. * zoom), px(h as f32 * cell + 8. * zoom)),
         },
-        px(4.),
+        px(4. * zoom),
         col(0x0b0e14),
         px(0.),
         gpui::transparent_black(),
@@ -2806,9 +2810,12 @@ impl Render for LogixApp {
         let palette = self.render_palette(cx);
         let status_bar = self.render_status_bar(cx);
 
+        let menu_open = self.dialog.is_some()
+            || self.clock_menu.is_some()
+            || self.matrix_menu.is_some();
         div()
             .id("root")
-            .key_context("Logix")
+            .key_context(if menu_open { "Dialog" } else { "Logix" })
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::root_key_down))
             .on_action(cx.listener(Self::delete_selected))
