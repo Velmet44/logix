@@ -1,13 +1,15 @@
 // logix — main UI: toolbar, palette, interactive canvas, wiring, simulation HUD
 use gpui::{
     canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, Context, Div, FocusHandle,
-    FontWeight, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels,
-    Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, Stateful, Window,
+    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, Stateful,
+    Window,
 };
 use std::cell::RefCell;
 use std::rc::Rc;
 
 use crate::circuit::*;
+use crate::circuit::{compile_ic, ic_size, ic_pin_pos};
 use crate::theme::*;
 use crate::{CancelPending, ClearCircuit, DuplicateSelection, LoadCircuit, LoadDemo, SaveCircuit, ToggleRun, DeleteSelection, CycleSpeed};
 
@@ -33,6 +35,10 @@ pub struct LogixApp {
     running: bool,
     tick_ms: u64,
     zoom: f32,
+    library: Vec<IcDef>,
+    dialog: Option<IcDialog>,
+    clock_menu: Option<ClockMenu>,
+    last_sim_sig: u64,
     status: SharedString,
     add_offset: usize,
     last_notify: std::time::Instant,
@@ -43,6 +49,19 @@ fn autosave_path() -> std::path::PathBuf {
     std::env::var_os("HOME")
         .map(|h| std::path::PathBuf::from(h).join(".logix").join("autosave.json"))
         .unwrap_or_else(|| std::path::PathBuf::from(".logix-autosave.json"))
+}
+
+pub struct IcDialog {
+    pub name: String,
+    pub desc: String,
+    pub field: usize,
+}
+
+pub struct ClockMenu {
+    pub id: CompId,
+    /// Window position of the popup.
+    pub pos: Point<Pixels>,
+    pub typed: String,
 }
 
 struct DragState {
@@ -89,7 +108,7 @@ impl LogixApp {
 
         let autosave_json = serde_json::to_string(&circuit).unwrap_or_default();
 
-        let app = LogixApp {
+        let mut app = LogixApp {
             circuit,
             focus_handle,
             canvas_bounds,
@@ -105,13 +124,37 @@ impl LogixApp {
             zoom: std::env::var("LOGIX_ZOOM")
                 .ok()
                 .and_then(|z| z.parse::<f32>().ok())
-                .map(|z| z.clamp(0.3, 3.))
+                .map(|z| z.clamp(0.1, 3.))
                 .unwrap_or(1.),
+            library: load_ic_library(),
+            dialog: None,
+            clock_menu: None,
+            last_sim_sig: 0,
             status,
             add_offset: 0,
             last_notify: std::time::Instant::now(),
             autosave_json,
         };
+
+        // Test/verification hooks (harmless in normal use).
+        if std::env::var("LOGIX_DIALOG").is_ok() {
+            app.open_compile_dialog(cx);
+        }
+        if std::env::var("LOGIX_CLKMENU").is_ok() {
+            if let Some(id) = app
+                .circuit
+                .components
+                .values()
+                .find(|c| c.kind == Kind::Clock)
+                .map(|c| c.id)
+            {
+                app.clock_menu = Some(ClockMenu {
+                    id,
+                    pos: point(px(80.), px(520.)),
+                    typed: String::new(),
+                });
+            }
+        }
 
         // Simulation loop: fixed-rate ticks while running + periodic autosave.
         cx.spawn(async move |this, cx| {
@@ -128,13 +171,19 @@ impl LogixApp {
                     .update(cx, |a, cx| {
                         if a.running {
                             a.circuit.tick(a.tick_ms);
+                            // Only redraw when any signal actually changed —
+                            // keeps static circuits perfectly idle.
+                            let sig = sim_signature(&a.circuit);
+                            if sig != a.last_sim_sig {
+                                a.last_sim_sig = sig;
+                                cx.notify();
+                            }
                         }
                         // Autosave roughly every ~2s of wall time.
                         n += 1;
                         if n % 25 == 0 {
                             a.autosave();
                         }
-                        cx.notify();
                     })
                     .is_err()
                 {
@@ -193,7 +242,9 @@ impl LogixApp {
     /// Zoom by a multiplicative factor, keeping `mouse` (or the canvas centre)
     /// stationary on screen.
     fn zoom_at(&mut self, factor: f32, mouse: Option<Point<Pixels>>, cx: &mut Context<Self>) {
-        let new_zoom = (self.zoom * factor).clamp(0.3, 3.0);
+        const MIN_ZOOM: f32 = 0.1;
+        const MAX_ZOOM: f32 = 3.0;
+        let new_zoom = (self.zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
         if (new_zoom - self.zoom).abs() < f32::EPSILON {
             return;
         }
@@ -248,6 +299,195 @@ impl LogixApp {
         self.pan = point(px(pan.0), px(pan.1));
         self.status = "Circuit fitted & centred".into();
         cx.notify();
+    }
+
+    /// Routes keystrokes to the compile dialog / clock menu when open.
+    fn root_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.dialog.is_none() && self.clock_menu.is_none() {
+            return; // normal key handling
+        }
+        let k = &ev.keystroke;
+        let modifier_combo = k.modifiers.control || k.modifiers.alt || k.modifiers.platform;
+        let key = k.key.as_str().to_string();
+        let mut compile_now = false;
+
+        if self.dialog.is_some() {
+            if let Some(d) = self.dialog.as_mut() {
+                match key.as_str() {
+                    "escape" => {
+                        self.dialog = None;
+                        self.status = "Compile cancelled".into();
+                    }
+                    "enter" => {
+                        compile_now = true;
+                    }
+                    "tab" => {
+                        d.field = (d.field + 1) % 2;
+                    }
+                    "backspace" => {
+                        let buf = match d.field {
+                            0 => &mut d.name,
+                            _ => &mut d.desc,
+                        };
+                        buf.pop();
+                    }
+                    "space" if !modifier_combo => {
+                        let buf = match d.field {
+                            0 => &mut d.name,
+                            _ => &mut d.desc,
+                        };
+                        buf.push(' ');
+                    }
+                    single if single.chars().count() == 1 && !modifier_combo => {
+                        let buf = match d.field {
+                            0 => &mut d.name,
+                            _ => &mut d.desc,
+                        };
+                        buf.push_str(&key);
+                    }
+                    _ if !modifier_combo => {
+                        cx.stop_propagation(); // swallow plain keys while typing
+                        cx.notify();
+                        return;
+                    }
+                    _ => return, // let ctrl combos work as usual
+                }
+            }
+            cx.stop_propagation();
+            if compile_now {
+                self.do_compile(cx);
+            } else {
+                cx.notify();
+            }
+            return;
+        }
+
+        if let Some(menu) = self.clock_menu.as_mut() {
+            match key.as_str() {
+                "escape" => {
+                    self.clock_menu = None;
+                    self.status = "Clock menu closed".into();
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    self.apply_clock_menu(cx);
+                    return;
+                }
+                "backspace" => {
+                    menu.typed.pop();
+                }
+                single if single.chars().count() == 1 && !modifier_combo => {
+                    menu.typed.push_str(&key);
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            cx.notify();
+        }
+    }
+
+    /// Open the compile-IC dialog with a default name.
+    fn open_compile_dialog(&mut self, cx: &mut Context<Self>) {
+        let n = self.library.len() + self.circuit.components.len() + 1;
+        self.dialog = Some(IcDialog {
+            name: format!("IC-{}", n),
+            desc: String::new(),
+            field: 0,
+        });
+        self.status = "Type a name for the chip…".into();
+        cx.notify();
+    }
+
+    /// Compile the current canvas into an IC: save it to the ics folder,
+    /// register it in the palette and place an instance on the canvas.
+    fn do_compile(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = self.dialog.take() else { return };
+        let name = d.name.trim().to_string();
+        if name.is_empty() {
+            self.dialog = Some(d);
+            self.status = "Give the IC a name first".into();
+            cx.notify();
+            return;
+        }
+        let desc = d.desc.trim().to_string();
+        match compile_ic(self.circuit.clone(), name.clone(), desc.clone()) {
+            Err(e) => {
+                self.dialog = Some(d);
+                self.status = e.into();
+            }
+            Ok(mut def) => {
+                // Fill the working copy's state fields on the template.
+                def.inner.rebuild_sim_state();
+                for &cid in &def.input_ids {
+                    if let Some(bc) = def.inner.components.get_mut(&cid) {
+                        bc.state = false;
+                    }
+                }
+                let save_result = save_ic_def(&def);
+                self.library.push(def.clone());
+
+                // Place an instance at the centre of the view.
+                let (w, h) = ic_size(&def);
+                let spot = self.center_spot(w, h);
+                let id = self.circuit.add_ic(def, spot.0, spot.1);
+                self.selected = Some(id);
+                self.status = match save_result {
+                    Ok(path) => format!("IC '{}' compiled → {} (placed on canvas)", name, path.display()).into(),
+                    Err(e) => format!("IC '{}' compiled & placed — save failed: {e}", name).into(),
+                };
+            }
+        }
+        cx.notify();
+    }
+
+    /// A snap-aligned free spot near the centre of the visible canvas.
+    fn center_spot(&self, w: f32, h: f32) -> (f32, f32) {
+        let b = self
+            .canvas_bounds
+            .borrow()
+            .map(|b| b.size)
+            .unwrap_or(size(px(800.), px(600.)));
+        let center_x = (f32::from(b.width) / 2. - f32::from(self.pan.x)) / self.zoom;
+        let center_y = (f32::from(b.height) / 2. - f32::from(self.pan.y)) / self.zoom;
+        (
+            Self::snap((center_x - w / 2.).clamp(24., 4000.)),
+            Self::snap((center_y - h / 2.).clamp(24., 4000.)),
+        )
+    }
+
+    /// Apply the typed period from the clock menu.
+    fn apply_clock_menu(&mut self, cx: &mut Context<Self>) {
+        if let Some(menu) = self.clock_menu.take() {
+            match parse_period_us(&menu.typed) {
+                Some(us) => {
+                    self.set_clock_period_us(menu.id, us);
+                    self.status = format!(
+                        "Clock set to {} ({})",
+                        fmt_period_us(us),
+                        hz_string(us)
+                    )
+                    .into();
+                }
+                None => {
+                    self.status = format!(
+                        "Couldn't parse \"{}\" — try e.g. 0.1ms, 250us, 10hz, 2khz",
+                        menu.typed
+                    )
+                    .into();
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    fn set_clock_period_us(&mut self, id: CompId, us: u64) {
+        if let Some(c) = self.circuit.components.get_mut(&id) {
+            if c.kind == Kind::Clock {
+                c.period_us = us;
+                c.period_ms = (us / 1000).max(1);
+                c.acc_ms = 0;
+            }
+        }
     }
 
     fn canvas_scroll(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -412,6 +652,15 @@ impl LogixApp {
             return;
         };
         self.selected = Some(id);
+        if let Some(comp) = self.circuit.components.get(&id) {
+            if let Some(def) = &comp.ic {
+                self.status = if def.description.is_empty() {
+                    format!("IC {} — no description", def.name).into()
+                } else {
+                    format!("IC {} — {}", def.name, def.description).into()
+                };
+            }
+        }
         if let Some(comp) = self.circuit.components.get_mut(&id) {
             // Momentary button: pressing drives its output high until release.
             if comp.kind == Kind::Button {
@@ -703,12 +952,16 @@ impl LogixApp {
             .filter_map(|w| {
                 let fc = self.circuit.components.get(&w.from.comp)?;
                 let tc = self.circuit.components.get(&w.to.comp)?;
-                let (fx, fy) = pin_pos(fc.kind, PinSide::Out, w.from.ix);
-                let (tx, ty) = pin_pos(tc.kind, PinSide::In, w.to.ix);
+                let (fx, fy) = fc.pin_at(PinSide::Out, w.from.ix);
+                let (tx, ty) = tc.pin_at(PinSide::In, w.to.ix);
+                let hi = match (&fc.ic, w.from.side) {
+                    (Some(_), PinSide::Out) => fc.outs.get(w.from.ix).copied().unwrap_or(false),
+                    _ => fc.out,
+                };
                 Some(WireGeom {
                     p0: point(px(fc.x + fx), px(fc.y + fy)),
                     p1: point(px(tc.x + tx), px(tc.y + ty)),
-                    hi: fc.out,
+                    hi,
                 })
             })
             .collect()
@@ -717,7 +970,7 @@ impl LogixApp {
     /// Pin centre in canvas coordinates (component pos + pin offset).
     fn pin_canvas_pos(&self, r: PinRef) -> Option<Point<Pixels>> {
         let c = self.circuit.components.get(&r.comp)?;
-        let (ox, oy) = pin_pos(c.kind, r.side, r.ix);
+        let (ox, oy) = c.pin_at(r.side, r.ix);
         Some(point(px(c.x + ox), px(c.y + oy)))
     }
 
@@ -726,8 +979,8 @@ impl LogixApp {
         for (ix, w) in self.circuit.wires.iter().enumerate() {
             let Some(fc) = self.circuit.components.get(&w.from.comp) else { continue };
             let Some(tc) = self.circuit.components.get(&w.to.comp) else { continue };
-            let (fx, fy) = pin_pos(fc.kind, PinSide::Out, w.from.ix);
-            let (tx, ty) = pin_pos(tc.kind, PinSide::In, w.to.ix);
+            let (fx, fy) = fc.pin_at(PinSide::Out, w.from.ix);
+            let (tx, ty) = tc.pin_at(PinSide::In, w.to.ix);
             for pt in wire_points(
                 point(px(fc.x + fx), px(fc.y + fy)),
                 point(px(tc.x + tx), px(tc.y + ty)),
@@ -747,11 +1000,11 @@ impl LogixApp {
         for c in self.circuit.components.values() {
             for side in [PinSide::In, PinSide::Out] {
                 let n = match side {
-                    PinSide::In => c.kind.inputs(),
-                    PinSide::Out => c.kind.outputs(),
+                    PinSide::In => c.num_inputs(),
+                    PinSide::Out => c.num_outputs(),
                 };
                 for ix in 0..n {
-                    let (ox, oy) = pin_pos(c.kind, side, ix);
+                    let (ox, oy) = c.pin_at(side, ix);
                     let center = point(px(c.x + ox), px(c.y + oy));
                     let dx = f32::from(center.x - pos.x);
                     let dy = f32::from(center.y - pos.y);
@@ -889,6 +1142,10 @@ impl LogixApp {
                 this.do_clear(cx);
             }))
             .child(div().w_2())
+            .child(self.tool_button("btn-make-ic", "MAKE IC", ButtonStyle::Primary, cx, |this, cx| {
+                this.open_compile_dialog(cx);
+            }))
+            .child(div().w_2())
             .child(self.tool_button("btn-save", "SAVE", ButtonStyle::Default, cx, |this, cx| {
                 this.do_save(cx);
             }))
@@ -966,6 +1223,54 @@ impl LogixApp {
                     )
                     .on_click(cx.listener(move |this, _, _, cx| this.add_component(k, cx)))
             }))
+            .when(!self.library.is_empty(), |pal| {
+                pal.child(
+                        div()
+                            .child("IC LIBRARY")
+                            .text_size(px(10.))
+                            .text_color(alpha(col(0xd29922), 1.0))
+                            .px_1()
+                            .pt_1(),
+                    )
+                    .children(self.library.iter().enumerate().map(|(i, def)| {
+                        div()
+                            .id(("iclib", i))
+                            .flex()
+                            .flex_col()
+                            .px_2()
+                            .py_1()
+                            .rounded_sm()
+                            .cursor_pointer()
+                            .hover(|st| st.bg(alpha(col(0xffffff), 0.07)))
+                            .active(|st| st.opacity(0.7))
+                            .child(
+                                div()
+                                    .child(def.name.clone())
+                                    .text_size(px(11.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(col(0xd29922)),
+                            )
+                            .child(
+                                div()
+                                    .child(format!(
+                                        "{} in → {} out",
+                                        def.num_inputs(),
+                                        def.num_outputs()
+                                    ))
+                                    .text_size(px(9.))
+                                    .text_color(alpha(col(DIM), 0.8)),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let def = this.library[i].clone();
+                                let (w, h) = ic_size(&def);
+                                let spot = this.center_spot(w, h);
+                                let id = this.circuit.add_ic(def, spot.0, spot.1);
+                                this.selected = Some(id);
+                                this.status = "IC placed — wire its pins like any gate".into();
+                                cx.notify();
+                            }))
+                    }))
+            })
             .child(div().flex_1())
             .child(
                 div()
@@ -983,8 +1288,9 @@ impl LogixApp {
             let id = c.id;
             let kind = c.kind;
             let zoom = self.zoom;
-            let (w, h) = kind_size(kind);
+            let (w, h) = c.size();
             let pin_hit = (14. * zoom).clamp(8., 18.);
+            let kind = c.kind;
             let is_sel = self.selected == Some(id);
             let color = kind_color(kind);
             let is_dragging = self.dragging.as_ref().map(|d| d.id == id).unwrap_or(false);
@@ -1102,6 +1408,31 @@ impl LogixApp {
                         .inset_0(),
                     )
                 }
+                Kind::Ic => {
+                    // Compiled chip: dark DIP-style body with notch + labels
+                    let (def_name, def_desc, n_in, n_out) = match &c.ic {
+                        Some(def) => (
+                            def.name.clone(),
+                            def.description.clone(),
+                            def.num_inputs(),
+                            def.num_outputs(),
+                        ),
+                        None => ("IC".into(), String::new(), 0, 0),
+                    };
+                    let _ = (n_in, n_out);
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .size_full()
+                        .child(
+                            div()
+                                .child(def_name)
+                                .text_size(px((12. * zoom).max(7.)))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col(TEXT)),
+                        )
+                }
                 k => {
                     // Gates: distinctive-shape symbol painted on a canvas
                     div().size_full().child(
@@ -1150,15 +1481,33 @@ impl LogixApp {
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(move |this, _, _, cx| {
-                        this.remove_component(id, cx);
+                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
+                        let kind = this
+                            .circuit
+                            .components
+                            .get(&id)
+                            .map(|c| c.kind)
+                            .unwrap_or(Kind::Led);
+                        if kind == Kind::Clock {
+                            let vp = window.viewport_size();
+                            let x = f32::from(ev.position.x).min(f32::from(vp.width) - 220.);
+                            let y = f32::from(ev.position.y).min(f32::from(vp.height) - 250.);
+                            this.clock_menu = Some(ClockMenu {
+                                id,
+                                pos: point(px(x.max(0.)), px(y.max(0.))),
+                                typed: String::new(),
+                            });
+                            this.status = "Set the clock speed — Enter applies".into();
+                        } else {
+                            this.remove_component(id, cx);
+                        }
                         cx.stop_propagation();
                     }),
                 );
 
             // Input pins (left side)
-            for ix in 0..kind.inputs() {
-                let (ox, oy) = pin_pos(kind, PinSide::In, ix);
+            for ix in 0..c.num_inputs() {
+                let (ox, oy) = c.pin_at(PinSide::In, ix);
                 let v = c.inputs.get(ix).copied().unwrap_or(false);
                 let pref = PinRef {
                     comp: id,
@@ -1168,8 +1517,8 @@ impl LogixApp {
                 root = root.child(render_pin(ox * zoom, oy * zoom, v, pref, pin_hit, cx));
             }
             // Output pins (right side)
-            for ix in 0..kind.outputs() {
-                let (ox, oy) = pin_pos(kind, PinSide::Out, ix);
+            for ix in 0..c.num_outputs() {
+                let (ox, oy) = c.pin_at(PinSide::Out, ix);
                 let v = c.out;
                 let pref = PinRef {
                     comp: id,
@@ -1177,6 +1526,55 @@ impl LogixApp {
                     ix,
                 };
                 root = root.child(render_pin(ox * zoom, oy * zoom, v, pref, pin_hit, cx));
+            }
+
+            // IC chips: DIP notch on top + pin labels
+            if kind == Kind::Ic {
+                if let Some(def) = c.ic.as_ref() {
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px((w / 2. - 4.5) * zoom))
+                            .top(px(-4.5 * zoom))
+                            .size(px(9. * zoom))
+                            .rounded_full()
+                            .bg(col(BG))
+                            .border_1()
+                            .border_color(col(BORDER)),
+                    );
+                    for ix in 0..def.num_inputs() {
+                        let (_, y) = ic_pin_pos(def, PinSide::In, ix);
+                        let label = def.input_labels.get(ix).cloned().unwrap_or_default();
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .left(px(6. * zoom))
+                                .top(px((y * zoom) - 5. * zoom))
+                                .child(
+                                    div()
+                                        .child(label)
+                                        .text_size(px((9. * zoom).max(6.)))
+                                        .text_color(alpha(col(DIM), 0.95)),
+                                ),
+                        );
+                    }
+                    for ix in 0..def.num_outputs() {
+                        let (_, y) = ic_pin_pos(def, PinSide::Out, ix);
+                        let label = def.output_labels.get(ix).cloned().unwrap_or_default();
+                        root = root.child(
+                            div()
+                                .absolute()
+                                .right(px(6. * zoom))
+                                .top(px((y * zoom) - 5. * zoom))
+                                .child(
+                                    div()
+                                        .child(label)
+                                        .text_size(px((9. * zoom).max(6.)))
+                                        .text_color(alpha(col(DIM), 0.95)),
+                                ),
+                        );
+                    }
+                }
             }
 
             out.push(root.into_any_element());
@@ -1204,8 +1602,8 @@ impl LogixApp {
             .child(
                 div()
                     .child(format!(
-                        "tick #{}  ·  {} components  ·  {} wires  ·  zoom {}%",
-                        self.circuit.tick,
+                        "{}  ·  {} components  ·  {} wires  ·  zoom {}%",
+                        if self.running { "RUNNING" } else { "PAUSED" },
                         self.circuit.components.len(),
                         self.circuit.wires.len(),
                         (self.zoom * 100.) as i32
@@ -1259,14 +1657,19 @@ fn paint_scene(
     wires: Vec<WireGeom>,
     pending: Option<(Point<Pixels>, Point<Pixels>)>,
 ) {
-    // Grid lines (window coordinates)
-    let step = 40. * zoom;
+    // Grid lines (window coordinates). Step adapts so lines stay >=40px
+    // apart on screen — keeps quad counts low at extreme zoom-out.
+    let step_screen = (40. * zoom).max(40.);
     let x0 = f32::from(bounds.origin.x);
     let y0 = f32::from(bounds.origin.y);
-    let nx = (f32::from(bounds.size.width) / step).ceil() as i32;
-    let ny = (f32::from(bounds.size.height) / step).ceil() as i32;
-    for i in 0..=nx {
-        let x = px(x0 + i as f32 * step);
+    let px_x0 = f32::from(pan.x);
+    let px_y0 = f32::from(pan.y);
+    let m0x = ((0. - px_x0) / step_screen).floor() as i32;
+    let m1x = ((f32::from(bounds.size.width) - px_x0) / step_screen).ceil() as i32;
+    let m0y = ((0. - px_y0) / step_screen).floor() as i32;
+    let m1y = ((f32::from(bounds.size.height) - px_y0) / step_screen).ceil() as i32;
+    for m in m0x..=m1x {
+        let x = px(x0 + m as f32 * step_screen);
         window.paint_quad(fill(
             Bounds {
                 origin: point(x, bounds.origin.y),
@@ -1275,8 +1678,8 @@ fn paint_scene(
             alpha(col(0xffffff), 0.035),
         ));
     }
-    for i in 0..=ny {
-        let y = px(y0 + i as f32 * step);
+    for m in m0y..=m1y {
+        let y = px(y0 + m as f32 * step_screen);
         window.paint_quad(fill(
             Bounds {
                 origin: point(bounds.origin.x, y),
@@ -1294,10 +1697,24 @@ fn paint_scene(
         )
     };
 
-    // Wires as S-curves
+    // Wires as S-curves (culled when fully offscreen)
+    let cull_m = 80.;
+    let lo_x = x0 - cull_m;
+    let hi_x = x0 + f32::from(bounds.size.width) + cull_m;
+    let lo_y = y0 - cull_m;
+    let hi_y = y0 + f32::from(bounds.size.height) + cull_m;
     for w in wires {
-        let a = clamp_pt(win(w.p0), bounds);
-        let b = clamp_pt(win(w.p1), bounds);
+        let raw_a = win(w.p0);
+        let raw_b = win(w.p1);
+        let off_x = (f32::from(raw_a.x) < lo_x && f32::from(raw_b.x) < lo_x)
+            || (f32::from(raw_a.x) > hi_x && f32::from(raw_b.x) > hi_x);
+        let off_y = (f32::from(raw_a.y) < lo_y && f32::from(raw_b.y) < lo_y)
+            || (f32::from(raw_a.y) > hi_y && f32::from(raw_b.y) > hi_y);
+        if off_x || off_y {
+            continue;
+        }
+        let a = clamp_pt(raw_a, bounds);
+        let b = clamp_pt(raw_b, bounds);
         let dx = (f32::from(b.x - a.x) * 0.45).max(24. * zoom);
         let m = point(px(f32::from(a.x) + dx.max(0.)), px((f32::from(a.y) + f32::from(b.y)) * 0.5));
         let color = col(if w.hi { HIGH } else { 0x526180 });
@@ -1459,7 +1876,7 @@ fn fit_transform(min: (f32, f32), max: (f32, f32), viewport: (f32, f32)) -> (f32
     let bh = (max.1 - min.1).max(1.);
     let zoom = ((viewport.0 - 2. * margin) / bw)
         .min((viewport.1 - 2. * margin) / bh)
-        .clamp(0.3, 2.5);
+        .clamp(0.1, 2.5);
     let pan = (
         viewport.0 / 2. - (min.0 + max.0) / 2. * zoom,
         viewport.1 / 2. - (min.1 + max.1) / 2. * zoom,
@@ -1469,7 +1886,23 @@ fn fit_transform(min: (f32, f32), max: (f32, f32), viewport: (f32, f32)) -> (f32
 
 #[cfg(test)]
 mod ui_tests {
-    use super::fit_transform;
+    use super::{fit_transform, parse_period_us};
+
+    #[test]
+    fn parse_periods() {
+        assert_eq!(parse_period_us("0.1ms"), Some(100));
+        assert_eq!(parse_period_us("1ms"), Some(1000));
+        assert_eq!(parse_period_us("250"), Some(250_000));
+        assert_eq!(parse_period_us("500us"), Some(500));
+        assert_eq!(parse_period_us("2s"), Some(2_000_000));
+        assert_eq!(parse_period_us("10hz"), Some(100_000));
+        assert_eq!(parse_period_us("2khz"), Some(500));
+        assert_eq!(parse_period_us("1mhz"), Some(1));
+        assert_eq!(parse_period_us("abc"), None);
+        assert_eq!(parse_period_us(""), None);
+        assert_eq!(parse_period_us("0.05ms"), None); // below the 0.1ms floor
+        assert_eq!(parse_period_us("-5"), None);
+    }
 
     #[test]
     fn fit_centers_and_scales() {
@@ -1486,9 +1919,9 @@ mod ui_tests {
 
     #[test]
     fn fit_large_circuit_zooms_out() {
-        // 4000x1000 circuit in a 1000x600 viewport -> zoom hits the 0.3 floor
-        let (zoom, _) = fit_transform((0., 0.), (4000., 1000.), (1000., 600.));
-        assert!((zoom - 0.3).abs() < 1e-3, "clamped to min zoom, got {zoom}");
+        // 10000x1000 circuit in a 1000x600 viewport -> zoom hits the 0.1 floor
+        let (zoom, _) = fit_transform((0., 0.), (10000., 1000.), (1000., 600.));
+        assert!((zoom - 0.1).abs() < 1e-3, "clamped to min zoom, got {zoom}");
     }
 }
 
@@ -1570,6 +2003,307 @@ fn wire_points(p0: Point<Pixels>, p1: Point<Pixels>) -> Vec<Point<Pixels>> {
     pts
 }
 
+fn dialog_field(
+    label: &'static str,
+    value: String,
+    active: bool,
+    ix: usize,
+    cx: &mut Context<LogixApp>,
+) -> Div {
+    let shown = if active {
+        format!("{}▏", value.clone())
+    } else {
+        value.clone()
+    };
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(2.))
+        .child(
+            div()
+                .child(label)
+                .text_size(px(9.))
+                .text_color(alpha(col(DIM), 0.9)),
+        )
+        .child(
+            div()
+                .id(("dlg-field", ix))
+                .px_2()
+                .py(px(4.))
+                .rounded_sm()
+                .bg(col(0x0d1117))
+                .border_1()
+                .border_color(if active { col(ACCENT) } else { col(BORDER) })
+                .cursor_pointer()
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    if let Some(d) = this.dialog.as_mut() {
+                        d.field = ix;
+                    }
+                    cx.notify();
+                }))
+                .child(
+                    div()
+                        .child(shown)
+                        .text_size(px(12.5))
+                        .text_color(col(if value.is_empty() && !active { DIM } else { TEXT })),
+                ),
+        )
+}
+
+fn render_compile_dialog(
+    name: String,
+    desc: String,
+    field: usize,
+    cx: &mut Context<LogixApp>,
+) -> Div {
+    // Test mode (LOGIX_DIALOG) shifts the dialog left so screenshots are not
+    // occluded by system popups that also centre on screen.
+    let test_mode = std::env::var("LOGIX_DIALOG").is_ok();
+    div()
+        .absolute()
+        .inset_0()
+        .bg(alpha(col(0x000000), 0.6))
+        .flex()
+        .items_center()
+        .when(test_mode, |d| d.justify_start().pl(px(190.)))
+        .when(!test_mode, |d| d.justify_center())
+        .child(
+            div()
+                .id("ic-dialog")
+                .w(px(430.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_lg()
+                .bg(col(PANEL_2))
+                .border_1()
+                .border_color(col(BORDER))
+                .shadow_xl()
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .child(
+                            div()
+                                .child("COMPILE IC")
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col(ACCENT)),
+                        )
+                        .child(
+                            div()
+                                .child("the whole canvas becomes one chip — INPUT/BUTTONs become its input pins, LEDs become its output pins")
+                                .text_size(px(10.))
+                                .text_color(alpha(col(DIM), 0.95)),
+                        ),
+                )
+                .child(dialog_field("NAME", name, field == 0, 0, cx))
+                .child(dialog_field("DESCRIPTION", desc, field == 1, 1, cx))
+                .child(
+                    div()
+                        .child("type · TAB switches field · ENTER compiles · ESC cancels")
+                        .text_size(px(10.))
+                        .text_color(alpha(col(DIM), 0.6)),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("dlg-cancel")
+                                .px_3()
+                                .py(px(4.))
+                                .rounded_sm()
+                                .text_size(px(12.))
+                                .cursor_pointer()
+                                .text_color(col(TEXT))
+                                .bg(alpha(col(DANGER), 0.18))
+                                .hover(|st| st.bg(alpha(col(DANGER), 0.3)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dialog = None;
+                                    this.status = "Compile cancelled".into();
+                                    cx.notify();
+                                }))
+                                .child("CANCEL"),
+                        )
+                        .child(
+                            div()
+                                .id("dlg-compile")
+                                .px_3()
+                                .py(px(4.))
+                                .rounded_sm()
+                                .text_size(px(12.))
+                                .cursor_pointer()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col(BG))
+                                .bg(col(HIGH))
+                                .hover(|st| st.bg(alpha(col(HIGH), 0.85)))
+                                .on_click(cx.listener(|this, _, _, cx| this.do_compile(cx)))
+                                .child("COMPILE"),
+                        ),
+                ),
+        )
+}
+
+fn render_clock_menu(
+    id: CompId,
+    pos: Point<Pixels>,
+    typed: String,
+    cx: &mut Context<LogixApp>,
+) -> Stateful<Div> {
+    let presets = [
+        ("0.1ms", 100u64),
+        ("1ms", 1_000),
+        ("10ms", 10_000),
+        ("50ms", 50_000),
+        ("100ms", 100_000),
+        ("500ms", 500_000),
+        ("1s", 1_000_000),
+        ("5s", 5_000_000),
+    ];
+    let parsed = parse_period_us(&typed);
+
+    div()
+        .id("clock-menu")
+        .absolute()
+        .left(pos.x)
+        .top(pos.y)
+        .w(px(210.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .bg(col(PANEL_2))
+        .border_1()
+        .border_color(col(BORDER))
+        .shadow_xl()
+        .child(
+            div()
+                .child("CLOCK SPEED")
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(col(ACCENT)),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(3.))
+                .children(presets.into_iter().map(|(label, us)| {
+                    div()
+                        .id(("clk-preset", us as usize))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .text_color(col(TEXT))
+                        .bg(alpha(col(0xffffff), 0.07))
+                        .hover(|st| st.bg(alpha(col(0xffffff), 0.16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.set_clock_period_us(id, us);
+                            this.clock_menu = None;
+                            this.status =
+                                format!("Clock set to {} ({})", fmt_period_us(us), hz_string(us))
+                                    .into();
+                            cx.notify();
+                        }))
+                        .child(label)
+                })),
+        )
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .child("CUSTOM (ms / us / s / hz / khz)")
+                        .text_size(px(9.))
+                        .text_color(alpha(col(DIM), 0.9)),
+                )
+                .child(
+                    div()
+                        .id("clk-custom")
+                        .px_2()
+                        .py(px(4.))
+                        .rounded_sm()
+                        .bg(col(0x0d1117))
+                        .border_1()
+                        .border_color(col(ACCENT))
+                        .child(
+                            div()
+                                .child(if typed.is_empty() {
+                                    "type a value…".to_string()
+                                } else {
+                                    format!("{}▏", typed)
+                                })
+                                .text_size(px(12.5))
+                                .text_color(col(if typed.is_empty() { DIM } else { TEXT })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .child(match parsed {
+                    Some(us) => format!(
+                        "= {} ({})",
+                        fmt_period_us(us),
+                        hz_string(us)
+                    ),
+                    None => "e.g. 0.1ms · 250us · 10hz · 2khz".to_string(),
+                })
+                .text_size(px(10.))
+                .text_color(if parsed.is_some() {
+                    col(HIGH)
+                } else {
+                    alpha(col(DIM), 0.8)
+                }),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .justify_end()
+                .child(
+                    div()
+                        .id("clk-delete")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .text_color(col(TEXT))
+                        .bg(alpha(col(DANGER), 0.2))
+                        .hover(|st| st.bg(alpha(col(DANGER), 0.35)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_component(id, cx);
+                            this.clock_menu = None;
+                        }))
+                        .child("DELETE"),
+                )
+                .child(
+                    div()
+                        .id("clk-apply")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(col(BG))
+                        .bg(col(HIGH))
+                        .hover(|st| st.bg(alpha(col(HIGH), 0.85)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.apply_clock_menu(cx)))
+                        .child("APPLY"),
+                ),
+        )
+}
+
 fn clamp_pt(p: Point<Pixels>, bounds: Bounds<Pixels>) -> Point<Pixels> {
     let m = 4.;
     let lo_x = f32::from(bounds.origin.x) - m;
@@ -1587,6 +2321,136 @@ fn fmt_period(ms: u64) -> String {
         format!("{ms}ms")
     } else {
         format!("{:.1}s", ms as f32 / 1000.)
+    }
+}
+
+pub fn ics_dir() -> std::path::PathBuf {
+    std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".logix").join("ics"))
+        .unwrap_or_else(|| std::path::PathBuf::from(".logix-ics"))
+}
+
+fn sanitize_filename(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if clean.is_empty() {
+        "IC".to_string()
+    } else {
+        clean
+    }
+}
+
+fn save_ic_def(def: &IcDef) -> Result<std::path::PathBuf, String> {
+    let dir = ics_dir();
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let path = dir.join(format!("{}.json", sanitize_filename(&def.name)));
+    let json =
+        serde_json::to_string_pretty(def).map_err(|e| e.to_string())?;
+    std::fs::write(&path, json).map_err(|e| e.to_string())?;
+    Ok(path)
+}
+
+fn load_ic_library() -> Vec<IcDef> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(ics_dir()) {
+        let mut paths: Vec<_> = entries
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
+            .collect();
+        paths.sort();
+        for path in paths {
+            if let Ok(json) = std::fs::read_to_string(&path) {
+                if let Ok(def) = serde_json::from_str::<IcDef>(&json) {
+                    out.push(def);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Parse a clock period/frequency expression into microseconds.
+/// Supports: "250" (ms), "0.1ms", "100us", "100000ns", "2s", "10hz", "2khz", "1mhz".
+pub fn parse_period_us(text: &str) -> Option<u64> {
+    let t = text.trim().to_lowercase();
+    if t.is_empty() {
+        return None;
+    }
+    let split = t
+        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '-' || c == '+'))
+        .unwrap_or(t.len());
+    let (num, unit) = t.split_at(split);
+    let v: f64 = num.trim().parse().ok()?;
+    if !(v.is_finite()) || v <= 0. {
+        return None;
+    }
+    let us = match unit.trim() {
+        "" | "ms" | "msec" | "millis" => v * 1000.,
+        "us" | "µs" | "usec" | "micros" => v,
+        "ns" | "nsec" => v / 1000.,
+        "s" | "sec" | "secs" => v * 1_000_000.,
+        "hz" | "h" => 1_000_000. / v,
+        "khz" | "kh" => 1_000. / v,
+        "mhz" | "mh" => 1. / v,
+        _ => return None,
+    };
+    if !us.is_finite() || us < 100. {
+        return None; // discretion floor: 0.1 ms
+    }
+    if us > 3_600_000_000. {
+        return None; // 1 hour ceiling
+    }
+    Some(us.round() as u64)
+}
+
+fn fmt_period_us(us: u64) -> String {
+    if us < 1000 {
+        format!("{}µs", us)
+    } else if us < 10_000 {
+        format!("{:.2}ms", us as f64 / 1000.)
+    } else if us < 1_000_000 {
+        format!("{:.1}ms", us as f64 / 1000.)
+    } else {
+        format!("{:.2}s", us as f64 / 1_000_000.)
+    }
+}
+
+/// FNV-1a signature of all live signal values — cheap change detection.
+fn sim_signature(c: &Circuit) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    for comp in c.components.values() {
+        h ^= comp.out as u64;
+        h = h.wrapping_mul(0x100000001b3);
+        for &v in &comp.inputs {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for &v in &comp.outs {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        if matches!(comp.kind, Kind::Clock | Kind::Input | Kind::Button) {
+            h ^= comp.state as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn hz_string(us: u64) -> String {
+    let hz = 1_000_000. / us as f64;
+    if hz >= 1000. {
+        format!("{:.2}kHz", hz / 1000.)
+    } else {
+        format!("{:.2}Hz", hz)
     }
 }
 
@@ -1631,6 +2495,7 @@ impl Render for LogixApp {
             .id("root")
             .key_context("Logix")
             .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::root_key_down))
             .on_action(cx.listener(Self::delete_selected))
             .on_action(cx.listener(Self::duplicate_selected))
             .on_action(cx.listener(Self::cancel_pending))
@@ -1674,6 +2539,20 @@ impl Render for LogixApp {
                     ),
             )
             .child(status_bar)
+            .when_some(
+                self.dialog
+                    .as_ref()
+                    .map(|d| (d.name.clone(), d.desc.clone(), d.field)),
+                |root, (name, desc, field)| {
+                    root.child(render_compile_dialog(name, desc, field, cx))
+                },
+            )
+            .when_some(
+                self.clock_menu
+                    .as_ref()
+                    .map(|m| (m.id, m.pos, m.typed.clone())),
+                |root, (id, pos, typed)| root.child(render_clock_menu(id, pos, typed, cx)),
+            )
     }
 }
 

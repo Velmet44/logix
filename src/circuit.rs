@@ -183,9 +183,12 @@ pub struct Component {
     /// Input: current value. Clock: current phase.
     #[serde(default)]
     pub state: bool,
-    /// Clock period in ms.
+    /// Clock period in ms (legacy field; period_us takes precedence).
     #[serde(default = "default_period")]
     pub period_ms: u64,
+    /// Clock period in microseconds (0 = derive from period_ms).
+    #[serde(default)]
+    pub period_us: u64,
     #[serde(skip)]
     pub acc_ms: u64,
     /// Live input pin values (simulation state).
@@ -393,6 +396,7 @@ impl Circuit {
             y,
             state: false,
             period_ms: 500,
+            period_us: 500_000,
             acc_ms: 0,
             inputs: vec![false; kind.inputs()],
             out: false,
@@ -424,6 +428,7 @@ impl Circuit {
             y,
             state: false,
             period_ms: 500,
+            period_us: 500_000,
             acc_ms: 0,
             inputs: vec![false; n_in],
             out: false,
@@ -462,9 +467,10 @@ impl Circuit {
 
     pub fn pin_value(&self, r: PinRef) -> Option<bool> {
         let c = self.components.get(&r.comp)?;
-        Some(match r.side {
-            PinSide::Out => c.out,
-            PinSide::In => c.inputs.get(r.ix).copied().unwrap_or(false),
+        Some(match (r.side, &c.ic) {
+            (PinSide::Out, Some(_)) => c.outs.get(r.ix).copied().unwrap_or(false),
+            (PinSide::Out, None) => c.out,
+            (PinSide::In, _) => c.inputs.get(r.ix).copied().unwrap_or(false),
         })
     }
 
@@ -487,6 +493,7 @@ impl Circuit {
                     .map(|p| (p + 1) % PERIODS.len())
                     .unwrap_or(0);
                 c.period_ms = PERIODS[ix];
+                c.period_us = PERIODS[ix] * 1000;
                 c.acc_ms = 0;
             }
         }
@@ -496,12 +503,18 @@ impl Circuit {
     pub fn tick(&mut self, dt_ms: u64) {
         self.tick = self.tick.wrapping_add(1);
 
-        // Clocks advance on their own.
+        // Clocks advance on their own (µs resolution; periods faster than the
+        // tick simply toggle every tick — aliasing is documented in the UI).
         for c in self.components.values_mut() {
             if c.kind == Kind::Clock {
-                c.acc_ms += dt_ms;
-                if c.acc_ms >= c.period_ms {
-                    c.acc_ms %= c.period_ms.max(1);
+                let period_us = if c.period_us > 0 {
+                    c.period_us
+                } else {
+                    c.period_ms.max(1) * 1000
+                };
+                c.acc_ms += dt_ms * 1000;
+                if c.acc_ms >= period_us {
+                    c.acc_ms %= period_us.max(1);
                     c.state = !c.state;
                 }
             }
@@ -513,7 +526,11 @@ impl Circuit {
             .iter()
             .filter_map(|w| {
                 let src = self.components.get(&w.from.comp)?;
-                Some((w.to, src.out))
+                let v = match (&src.ic, w.from.side) {
+                    (Some(_), PinSide::Out) => src.outs.get(w.from.ix).copied().unwrap_or(false),
+                    _ => src.out,
+                };
+                Some((w.to, v))
             })
             .collect();
         for (to, v) in driven {
@@ -762,3 +779,110 @@ mod tests {
         assert!(q(&c), "latch can still be set after a full cycle");
         let _ = idle;
     }
+
+#[cfg(test)]
+mod ic_tests {
+    use super::*;
+
+    /// A→B AND→LED sub-circuit used as an IC in several tests.
+    fn and_circuit() -> Circuit {
+        let mut c = Circuit::empty();
+        let a = c.add(Kind::Input, 0., 0.);
+        let b = c.add(Kind::Input, 0., 80.);
+        let g = c.add(Kind::And, 200., 0.);
+        let led = c.add(Kind::Led, 400., 0.);
+        c.connect(out_pin(a), in_pin(g, 0)).unwrap();
+        c.connect(out_pin(b), in_pin(g, 1)).unwrap();
+        c.connect(out_pin(g), in_pin(led, 0)).unwrap();
+        c
+    }
+
+    #[test]
+    fn compile_ic_boundaries() {
+        let def = compile_ic(and_circuit(), "AND-CHIP".into(), "two-input and".into()).unwrap();
+        assert_eq!(def.num_inputs(), 2);
+        assert_eq!(def.num_outputs(), 1);
+        assert_eq!(def.name, "AND-CHIP");
+        assert_eq!(def.input_labels, vec!["I1", "I2"]);
+        assert_eq!(def.output_labels, vec!["O1"]);
+        // inner ids point at real components
+        for &id in def.input_ids.iter().chain(&def.output_ids) {
+            assert!(def.inner.components.contains_key(&id));
+        }
+    }
+
+    #[test]
+    fn compile_requires_boundary() {
+        let mut c = Circuit::empty();
+        c.add(Kind::And, 0., 0.);
+        assert!(compile_ic(c, "X".into(), String::new()).is_err());
+    }
+
+    #[test]
+    fn ic_simulates_as_black_box() {
+        let def = compile_ic(and_circuit(), "AND-CHIP".into(), String::new()).unwrap();
+        let mut outer = Circuit::empty();
+        let a = outer.add(Kind::Input, 0., 0.);
+        let b = outer.add(Kind::Input, 0., 80.);
+        let chip = outer.add_ic(def.clone(), 200., 0.);
+        outer.connect(out_pin(a), in_pin(chip, 0)).unwrap();
+        outer.connect(out_pin(b), in_pin(chip, 1)).unwrap();
+
+        outer.toggle_input(a);
+        outer.settle(6);
+        eprintln!("DBG after a: outs={:?}", outer.components.get(&chip).unwrap().outs);
+        assert_eq!(outer.pin_value(out_pin(chip)), Some(false), "one input high");
+        outer.toggle_input(b);
+        outer.settle(6);
+        eprintln!("DBG after b: outs={:?}", outer.components.get(&chip).unwrap().outs);
+        assert_eq!(outer.pin_value(out_pin(chip)), Some(true), "both high");
+        outer.toggle_input(a);
+        outer.settle(6);
+        assert_eq!(outer.pin_value(out_pin(chip)), Some(false), "memory of inputs");
+    }
+
+    #[test]
+    fn ic_nested_in_ic() {
+        let and_def = compile_ic(and_circuit(), "AND-CHIP".into(), String::new()).unwrap();
+        // inner2: one INPUT drives an AND-CHIP instance, whose output drives a LED
+        let mut inner2 = Circuit::empty();
+        let a = inner2.add(Kind::Input, 0., 0.);
+        let chip = inner2.add_ic(and_def, 200., 0.);
+        let led = inner2.add(Kind::Led, 400., 0.);
+        inner2.connect(out_pin(a), in_pin(chip, 0)).unwrap();
+        inner2.connect(out_pin(a), in_pin(chip, 1)).unwrap();
+        inner2.connect(out_pin(chip), in_pin(led, 0)).unwrap();
+
+        let def2 = compile_ic(inner2, "BIG-CHIP".into(), String::new()).unwrap();
+        let mut outer = Circuit::empty();
+        let a = outer.add(Kind::Input, 0., 0.);
+        let big = outer.add_ic(def2, 200., 0.);
+        outer.connect(out_pin(a), in_pin(big, 0)).unwrap();
+        outer.toggle_input(a);
+        outer.settle(10);
+        assert_eq!(outer.pin_value(out_pin(big)), Some(true));
+        outer.toggle_input(a);
+        outer.settle(10);
+        assert_eq!(outer.pin_value(out_pin(big)), Some(false));
+    }
+
+    #[test]
+    fn ic_survives_json_roundtrip() {
+        let def = compile_ic(and_circuit(), "AND-CHIP".into(), String::new()).unwrap();
+        let mut outer = Circuit::empty();
+        let chip = outer.add_ic(def, 0., 0.);
+        let json = serde_json::to_string(&outer).unwrap();
+        let mut back: Circuit = serde_json::from_str(&json).unwrap();
+        back.rebuild_sim_state();
+        assert!(back.components.get(&chip).unwrap().ic.is_some());
+        assert_eq!(
+            back.components.get(&chip).unwrap().num_inputs(),
+            2
+        );
+    }
+}
+
+#[cfg(test)]
+mod dbg {
+    use super::*;
+}
