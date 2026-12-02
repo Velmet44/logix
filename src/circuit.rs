@@ -386,7 +386,10 @@ pub fn ic_pin_pos(ic: &IcDef, side: PinSide, ix: usize) -> (f32, f32) {
 /// Compile a circuit into an IC definition. INPUT/BUTTON components become
 /// input pins (ordered top-to-bottom, then left-to-right); LEDs become
 /// output pins.
-pub fn compile_ic(inner: Circuit, name: String, description: String) -> Result<IcDef, String> {
+pub fn compile_ic(mut inner: Circuit, name: String, description: String) -> Result<IcDef, String> {
+    // Persist any live matrix framebuffers into the template so ICs
+    // containing a Matrix keep their pattern.
+    inner.sync_frame_data();
     let mut inputs: Vec<&Component> = inner
         .components
         .values()
@@ -395,7 +398,7 @@ pub fn compile_ic(inner: Circuit, name: String, description: String) -> Result<I
     if inputs.is_empty() {
         return Err("Add at least one INPUT or BUTTON — they become the IC's input pins".into());
     }
-    inputs.sort_by_key(|c| ((c.y / 8.) as i32, (c.x / 8.) as i32));
+    inputs.sort_by_key(|c| ((c.y / 8.).floor() as i32, (c.x / 8.).floor() as i32));
 
     let mut outputs: Vec<&Component> = inner
         .components
@@ -405,7 +408,7 @@ pub fn compile_ic(inner: Circuit, name: String, description: String) -> Result<I
     if outputs.is_empty() {
         return Err("Add at least one LED — it becomes an output pin of the IC".into());
     }
-    outputs.sort_by_key(|c| ((c.y / 8.) as i32, (c.x / 8.) as i32));
+    outputs.sort_by_key(|c| ((c.y / 8.).floor() as i32, (c.x / 8.).floor() as i32));
 
     let mut input_ids = Vec::new();
     let mut input_labels = Vec::new();
@@ -511,12 +514,20 @@ pub fn build_mux(data_count: usize) -> Result<IcDef, String> {
     c.settle(4);
 
     let sel_names: Vec<String> = (0..sel_count).map(|j| format!("S{}", j)).collect();
-    let desc = format!(
-        "{}:1 multiplexer — DATA D0..D{} selected by bits S{}..S0 (S0 = LSB)",
-        data_count,
-        data_count - 1,
-        sel_count - 1
-    );
+    let desc = if sel_count == 1 {
+        format!(
+            "{}:1 multiplexer — DATA D0..D{} selected by S0",
+            data_count,
+            data_count - 1
+        )
+    } else {
+        format!(
+            "{}:1 multiplexer — DATA D0..D{} selected by bits S{}..S0 (S0 = LSB)",
+            data_count,
+            data_count - 1,
+            sel_count - 1
+        )
+    };
     let mut input_ids = d_ids.clone();
     input_ids.extend(&s_ids);
     let mut input_labels: Vec<String> = (0..data_count).map(|i| format!("D{}", i)).collect();
@@ -524,11 +535,9 @@ pub fn build_mux(data_count: usize) -> Result<IcDef, String> {
 
     let def = compile_ic(c, format!("MUX-{}:1", data_count), desc)?;
     // compile_ic derives boundary order by position; force our explicit order.
-    let mut def = def;
-    let mut fixed = def.clone();
+    let mut fixed = def;
     fixed.input_ids = input_ids.clone();
     fixed.input_labels = input_labels.clone();
-    let _ = (&def, &mut fixed);
     Ok(fixed)
 }
 
@@ -764,7 +773,11 @@ impl Circuit {
                             }
                         }
                     }
-                    c.inner.tick_step(dt_ms, advance_inner_clocks, 64);
+                    // One inner pass per outer pass: the outer loop already
+                    // iterates to a fixed point, so this stays linear instead
+                    // of 64x64 per tick and preserves 1-tick delay in
+                    // delayed mode (previously inner always settled instantly).
+                    c.inner.tick_step(dt_ms, advance_inner_clocks, 1);
                     for (i, &cid) in output_ids.iter().enumerate() {
                         let v = c
                             .inner
@@ -822,15 +835,25 @@ impl Circuit {
     }
 
     pub fn resize_matrix(&mut self, id: CompId, w: u32, h: u32) {
-        if let Some(c) = self.components.get_mut(&id) {
-            if c.kind == Kind::Matrix {
-                let (w, h) = (w.clamp(1, 64), h.clamp(1, 64));
-                c.mx_w = w;
-                c.mx_h = h;
-                c.frame = vec![false; (w as usize) * (h as usize)];
-                c.inputs = vec![false; c.num_inputs()];
+        let new_len = if let Some(c) = self.components.get(&id) {
+            if c.kind != Kind::Matrix {
+                return;
             }
+            let (w, h) = (w.clamp(1, 64), h.clamp(1, 64));
+            2 + addr_bits(w) + addr_bits(h)
+        } else {
+            return;
+        };
+        if let Some(c) = self.components.get_mut(&id) {
+            let (w, h) = (w.clamp(1, 64), h.clamp(1, 64));
+            c.mx_w = w;
+            c.mx_h = h;
+            c.frame = vec![false; (w as usize) * (h as usize)];
+            c.inputs = vec![false; c.num_inputs()];
         }
+        // Drop wires that drove pins which no longer exist after the shrink.
+        self.wires
+            .retain(|w| !(w.to.comp == id && w.to.ix >= new_len));
     }
 
     /// Encode live matrix framebuffers into their compact serialized form.
@@ -839,6 +862,11 @@ impl Circuit {
         for c in self.components.values_mut() {
             if c.kind == Kind::Matrix {
                 c.frame_data = c.frame.iter().map(|&b| if b { '1' } else { '0' }).collect();
+            }
+            // Keep compiled-IC templates serializable: their inner matrices
+            // live in `ic.inner`, not in the working copy.
+            if let Some(def) = c.ic.as_mut() {
+                def.inner.sync_frame_data();
             }
         }
     }
@@ -876,8 +904,9 @@ impl Circuit {
     }
 
     pub fn settle(&mut self, n: u32) {
+        // Pure combinational settle: dt=0 so clocks don't advance.
         for _ in 0..n {
-            self.tick(16);
+            self.tick(0);
         }
     }
 
@@ -896,10 +925,10 @@ impl Circuit {
 
         let _ = c.connect(out_pin(a), in_pin(and, 0));
         let _ = c.connect(out_pin(b), in_pin(and, 1));
-        let _ = c.connect(out_pin(and), in_pin(sum, 0));
+        let _ = c.connect(out_pin(and), in_pin(carry, 0));
         let _ = c.connect(out_pin(a), in_pin(xor, 0));
         let _ = c.connect(out_pin(b), in_pin(xor, 1));
-        let _ = c.connect(out_pin(xor), in_pin(carry, 0));
+        let _ = c.connect(out_pin(xor), in_pin(sum, 0));
         let _ = c.connect(out_pin(clk), in_pin(not, 0));
         let _ = c.connect(out_pin(not), in_pin(blink, 0));
 
@@ -1008,7 +1037,6 @@ mod tests {
         assert_eq!(back.components.len(), c.components.len());
         assert_eq!(back.wires.len(), c.wires.len());
     }
-}
 
     #[test]
     fn nand_sr_latch_remembers() {
@@ -1106,11 +1134,9 @@ mod ic_tests {
 
         outer.toggle_input(a);
         outer.settle(6);
-        eprintln!("DBG after a: outs={:?}", outer.components.get(&chip).unwrap().outs);
         assert_eq!(outer.pin_value(out_pin(chip)), Some(false), "one input high");
         outer.toggle_input(b);
         outer.settle(6);
-        eprintln!("DBG after b: outs={:?}", outer.components.get(&chip).unwrap().outs);
         assert_eq!(outer.pin_value(out_pin(chip)), Some(true), "both high");
         outer.toggle_input(a);
         outer.settle(6);
@@ -1156,11 +1182,6 @@ mod ic_tests {
             2
         );
     }
-}
-
-#[cfg(test)]
-mod dbg {
-    use super::*;
 }
 
 #[cfg(test)]
@@ -1302,7 +1323,7 @@ mod instant_tests {
         let (mut c, a, n3) = build();
         c.toggle_input(a);
         c.tick(16);
-c.tick(16);
+        c.tick(16);
         c.tick(16);
         assert_eq!(c.pin_value(out_pin(n3)), Some(false), "delayed settles after 3 ticks");
 

@@ -1,8 +1,10 @@
 [env]
-PKG_CONFIG_PATH = "/home/robotics/logix/vendor/pkgconfig"
+# Relative to the workspace root. Override per-machine with
+# `.cargo/config.local.toml` (gitignored) if you need absolute paths.
+PKG_CONFIG_PATH = "vendor/pkgconfig"
 
 [target.x86_64-unknown-linux-gnu]
-rustflags = ["-L", "native=/home/robotics/logix/vendor/lib"]
+rustflags = ["-L", "native=vendor/lib"]
 
 # Windows .exe cross-build: pure-Rust linking with bundled self-contained CRT
 [target.x86_64-pc-windows-gnu]
@@ -10,8 +12,9 @@ linker = "rust-lld"
 
 [target.x86_64-pc-windows-gnullvm]
 linker = "x86_64-w64-mingw32-gcc"
-# Static unwinder (avoids libunwind.dll dependency) + DPI manifest resource
+# Static unwinder (avoids libunwind.dll dependency) + DPI manifest resource.
+# Paths are workspace-relative so the repo builds on any checkout.
 rustflags = [
-    "-L", "/home/robotics/logix/vendor/winres/static-unwind",
-    "-C", "link-arg=/home/robotics/logix/vendor/winres/gpui-res.o",
+    "-L", "vendor/winres/static-unwind",
+    "-C", "link-arg=vendor/winres/gpui-res.o",
 ]

@@ -16,14 +16,14 @@
   },
   "3": {
    "id": 3,
-   "kind": "And",
+   "kind": "Xor",
    "x": 320,
    "y": 120,
    "state": false
   },
   "4": {
    "id": 4,
-   "kind": "Xor",
+   "kind": "And",
    "x": 320,
    "y": 260,
    "state": false

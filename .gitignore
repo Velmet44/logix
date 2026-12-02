@@ -1,4 +1,10 @@
-/target
+/target/
 # built artifacts are shipped via GitHub releases, not git
 dist/logix.exe
 dist/logix-windows.zip
+# vendored build cache (regenerable, huge)
+vendor/patches/gpui/target/
+# per-machine cargo overrides (absolute paths, toolchains)
+.cargo/config.local.toml
+# local verification logs
+check.log

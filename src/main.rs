@@ -43,6 +43,8 @@ pub fn main() {
             KeyBinding::new("space", ToggleRun, Some("Logix")),
             KeyBinding::new("ctrl-d", LoadDemo, Some("Logix")),
             KeyBinding::new("d", DuplicateSelection, Some("Logix")),
+            KeyBinding::new("t", CycleSpeed, Some("Logix")),
+            KeyBinding::new("ctrl-shift-c", ClearCircuit, Some("Logix")),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);

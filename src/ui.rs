@@ -47,9 +47,15 @@ pub struct LogixApp {
     autosave_json: String,
 }
 
-fn autosave_path() -> std::path::PathBuf {
+fn home_dir() -> Option<std::path::PathBuf> {
     std::env::var_os("HOME")
-        .map(|h| std::path::PathBuf::from(h).join(".logix").join("autosave.json"))
+        .map(std::path::PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(std::path::PathBuf::from))
+}
+
+fn autosave_path() -> std::path::PathBuf {
+    home_dir()
+        .map(|h| h.join(".logix").join("autosave.json"))
         .unwrap_or_else(|| std::path::PathBuf::from(".logix-autosave.json"))
 }
 
@@ -337,7 +343,7 @@ impl LogixApp {
         let (mut min_x, mut min_y, mut max_x, mut max_y) =
             (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
         for comp in self.circuit.components.values() {
-            let (w, h) = kind_size(comp.kind);
+            let (w, h) = comp.size();
             min_x = min_x.min(comp.x);
             min_y = min_y.min(comp.y);
             max_x = max_x.max(comp.x + w);
@@ -356,7 +362,7 @@ impl LogixApp {
 
     /// Routes keystrokes to the compile dialog / clock menu when open.
     fn root_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_none() && self.clock_menu.is_none() {
+        if self.dialog.is_none() && self.clock_menu.is_none() && self.matrix_menu.is_none() {
             return; // normal key handling
         }
         let k = &ev.keystroke;
@@ -622,10 +628,14 @@ impl LogixApp {
         };
         match ev.button {
             MouseButton::Right => {
-                // Cut a wire when right-clicking near it.
+                // Cut a wire when right-clicking near it; otherwise cancel pending wire.
                 if let Some(ix) = self.find_wire_at(c) {
                     self.circuit.wires.remove(ix);
                     self.status = "Wire removed".into();
+                    cx.notify();
+                } else if self.pending_from.is_some() {
+                    self.pending_from = None;
+                    self.status = "Wire cancelled".into();
                     cx.notify();
                 }
             }
@@ -685,9 +695,9 @@ impl LogixApp {
     fn canvas_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
         if let Some(d) = self.dragging.take() {
             if let Some(c) = self.to_canvas(ev.position) {
-                // A click = press and release within a few pixels.
+                // A click = press and release within a few screen pixels.
                 let moved = (f32::from(c.x - d.down.x).powi(2) + f32::from(c.y - d.down.y).powi(2)).sqrt();
-                if moved < 5. {
+                if moved < 5. / self.zoom.max(0.1) {
                     let kind = self
                         .circuit
                         .components
@@ -702,13 +712,19 @@ impl LogixApp {
                         }
                         Kind::Clock => {
                             self.circuit.cycle_clock_period(d.id);
-                            let period = self
+                            let us = self
                                 .circuit
                                 .components
                                 .get(&d.id)
-                                .map(|c| c.period_ms)
-                                .unwrap_or(500);
-                            self.status = format!("Clock period: {}", fmt_period(period)).into();
+                                .map(|c| {
+                                    if c.period_us > 0 {
+                                        c.period_us
+                                    } else {
+                                        c.period_ms.max(1) * 1000
+                                    }
+                                })
+                                .unwrap_or(500_000);
+                            self.status = format!("Clock period: {}", fmt_period_us(us)).into();
                         }
                         _ => {}
                     }
@@ -861,19 +877,40 @@ impl LogixApp {
         cx: &mut Context<Self>,
     ) {
         if let Some(id) = self.selected {
-            if let Some(comp) = self.circuit.components.get(&id) {
+            if let Some(comp) = self.circuit.components.get(&id).cloned() {
                 let kind = comp.kind;
-                let state = comp.state;
-                let period = comp.period_ms;
-                let new_id = self.circuit.add(kind, comp.x + 32., comp.y + 32.);
-                if let Some(n) = self.circuit.components.get_mut(&new_id) {
-                    n.state = state;
-                    n.period_ms = period;
-                    n.out = if kind.is_stateful() { state } else { false };
+                let new_id = self.circuit.next_id;
+                self.circuit.next_id = self.circuit.next_id.wrapping_add(1);
+                let mut cloned = comp.clone();
+                cloned.id = new_id;
+                cloned.x = (comp.x + 32.).clamp(-8000., 8000.);
+                cloned.y = (comp.y + 32.).clamp(-8000., 8000.);
+                cloned.acc_ms = 0;
+                // Fresh simulation state, preserving configuration.
+                cloned.inputs = vec![false; cloned.num_inputs()];
+                if cloned.ic.is_some() {
+                    cloned.outs = vec![false; cloned.num_outputs()];
+                    cloned.out = false;
+                    if let Some(def) = cloned.ic.as_ref() {
+                        cloned.inner = def.inner.as_ref().clone();
+                        cloned.inner.rebuild_sim_state();
+                    }
+                } else {
+                    cloned.outs.clear();
+                    cloned.out = if kind.is_stateful() { cloned.state } else { false };
+                    // Matrix keeps its size; frame is cloned as-is.
+                    if kind == Kind::Matrix
+                        && cloned.frame.len()
+                            != (cloned.mx_w as usize) * (cloned.mx_h as usize)
+                    {
+                        cloned.frame =
+                            vec![false; (cloned.mx_w as usize) * (cloned.mx_h as usize)];
+                    }
                 }
+                self.circuit.components.insert(new_id, cloned);
                 self.selected = Some(new_id);
                 self.status = format!("Duplicated {}", kind.name()).into();
-                cx.notify();
+                self.settle_now(cx);
             }
         }
     }
@@ -897,7 +934,8 @@ impl LogixApp {
     }
 
     fn do_cycle_speed(&mut self, cx: &mut Context<Self>) {
-        const SPEEDS: [(&str, u64); 3] = [("SLOW", 200), ("NORM", 80), ("FAST", 30)];
+        // Ascending so `first ms >= current` + 1 cycles FAST -> NORM -> SLOW.
+        const SPEEDS: [(&str, u64); 3] = [("FAST", 30), ("NORM", 80), ("SLOW", 200)];
         let ix = SPEEDS
             .iter()
             .position(|(_, ms)| *ms >= self.tick_ms)
@@ -1083,8 +1121,10 @@ impl LogixApp {
         Some(point(px(c.x + ox), px(c.y + oy)))
     }
 
-    /// Wire index whose curve passes within ~7px of the canvas position.
+    /// Wire index whose curve passes within ~7 screen px of the canvas position.
     fn find_wire_at(&self, pos: Point<Pixels>) -> Option<usize> {
+        // Keep the hit radius constant on screen across zoom levels.
+        let tol = 7. / self.zoom.max(0.1);
         for (ix, w) in self.circuit.wires.iter().enumerate() {
             let Some(fc) = self.circuit.components.get(&w.from.comp) else { continue };
             let Some(tc) = self.circuit.components.get(&w.to.comp) else { continue };
@@ -1096,7 +1136,7 @@ impl LogixApp {
             ) {
                 let dx = f32::from(pt.x - pos.x);
                 let dy = f32::from(pt.y - pos.y);
-                if (dx * dx + dy * dy).sqrt() <= 7. {
+                if (dx * dx + dy * dy).sqrt() <= tol {
                     return Some(ix);
                 }
             }
@@ -1106,6 +1146,7 @@ impl LogixApp {
 
     /// Nearest pin to a canvas position within a small radius.
     fn find_pin_at(&self, pos: Point<Pixels>) -> Option<PinRef> {
+        let tol = 8. / self.zoom.max(0.1);
         for c in self.circuit.components.values() {
             for side in [PinSide::In, PinSide::Out] {
                 let n = match side {
@@ -1117,7 +1158,7 @@ impl LogixApp {
                     let center = point(px(c.x + ox), px(c.y + oy));
                     let dx = f32::from(center.x - pos.x);
                     let dy = f32::from(center.y - pos.y);
-                    if (dx * dx + dy * dy).sqrt() <= 8. {
+                    if (dx * dx + dy * dy).sqrt() <= tol {
                         return Some(PinRef {
                             comp: c.id,
                             side,
@@ -1419,7 +1460,6 @@ impl LogixApp {
             let zoom = self.zoom;
             let (w, h) = c.size();
             let pin_hit = (14. * zoom).clamp(8., 18.);
-            let kind = c.kind;
             let is_sel = self.selected == Some(id);
             let color = kind_color(kind);
             let is_dragging = self.dragging.as_ref().map(|d| d.id == id).unwrap_or(false);
@@ -1492,7 +1532,14 @@ impl LogixApp {
                         )
                         .child(
                             div()
-                                .child(fmt_period(c.period_ms))
+                                .child({
+                                    let us = if c.period_us > 0 {
+                                        c.period_us
+                                    } else {
+                                        c.period_ms.max(1) * 1000
+                                    };
+                                    fmt_period_us(us)
+                                })
                                 .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
@@ -1673,7 +1720,11 @@ impl LogixApp {
             // Output pins (right side)
             for ix in 0..c.num_outputs() {
                 let (ox, oy) = c.pin_at(PinSide::Out, ix);
-                let v = c.out;
+                let v = if c.ic.is_some() {
+                    c.outs.get(ix).copied().unwrap_or(false)
+                } else {
+                    c.out
+                };
                 let pref = PinRef {
                     comp: id,
                     side: PinSide::Out,
@@ -2678,8 +2729,8 @@ fn fmt_period(ms: u64) -> String {
 }
 
 pub fn ics_dir() -> std::path::PathBuf {
-    std::env::var_os("HOME")
-        .map(|h| std::path::PathBuf::from(h).join(".logix").join("ics"))
+    home_dir()
+        .map(|h| h.join(".logix").join("ics"))
         .unwrap_or_else(|| std::path::PathBuf::from(".logix-ics"))
 }
 
@@ -2794,6 +2845,16 @@ fn sim_signature(c: &Circuit) -> u64 {
             h ^= comp.state as u64;
             h = h.wrapping_mul(0x100000001b3);
         }
+        if comp.kind == Kind::Matrix {
+            h ^= comp.mx_w as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            h ^= comp.mx_h as u64;
+            h = h.wrapping_mul(0x100000001b3);
+            for &v in &comp.frame {
+                h ^= v as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
     }
     h
 }
@@ -2825,8 +2886,8 @@ pub fn parse_wxh(text: &str) -> Option<(u32, u32)> {
 }
 
 fn default_circuit_path() -> std::path::PathBuf {
-    std::env::var_os("HOME")
-        .map(|h| std::path::PathBuf::from(h).join("logix-circuit.json"))
+    home_dir()
+        .map(|h| h.join("logix-circuit.json"))
         .unwrap_or_else(|| std::path::PathBuf::from("logix-circuit.json"))
 }
 
@@ -2901,6 +2962,10 @@ impl Render for LogixApp {
                             .children(components)
                             .on_mouse_down(
                                 MouseButton::Left,
+                                cx.listener(Self::canvas_mouse_down),
+                            )
+                            .on_mouse_down(
+                                MouseButton::Right,
                                 cx.listener(Self::canvas_mouse_down),
                             )
                             .on_mouse_move(cx.listener(Self::canvas_mouse_move))
