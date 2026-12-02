@@ -1,1 +1,4 @@
 /target
+# built artifacts are shipped via GitHub releases, not git
+dist/logix.exe
+dist/logix-windows.zip

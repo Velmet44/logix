@@ -2,64 +2,65 @@
 
 A logic gate simulator and circuit builder — a native desktop app written in
 **Rust** with [gpui](https://crates.io/crates/gpui) (the GPU-accelerated UI
-framework behind Zed).
+framework behind Zed). Place gates, wire them up, watch the live simulation,
+compile your circuits into reusable ICs, and drive LED matrices and
+7-segment displays.
 
-![app](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-blue)
+![logix](docs/screenshot.png)
 
 ## Features
 
-- **Build circuits** on an infinite, pannable canvas with a snap-to-grid.
-- **Components**: INPUT toggle, momentary BUTTON, CLOCK (click to cycle
-  100 ms–5 s), LED indicator, 4-bit **7-segment** hex display, and gates with
-  classic **distinctive-shape symbols**: AND, OR, NOT, NAND, NOR, XOR, XNOR.
-- **Wiring** — drag from any pin to another pin (or click pin → pin).
-  Wires are coloured by the live signal (green = high). Feedback wiring
-  is allowed: wire a NOT to itself to build an oscillator.
+- **Build circuits** on an infinite, pannable, zoomable canvas (snap-to-grid).
+- **Components**: INPUT toggle, momentary BUTTON, CLOCK (100 ms–5 s, custom
+  speeds via right-click), LED, 4-bit **7-segment** display, addressable
+  **LED matrix** (persistent framebuffer, up to 64×64), and classic
+  **distinctive-shape gates**: AND, OR, NOT, NAND, NOR, XOR, XNOR.
 - **Live simulation** — discrete tick-based propagation (one gate delay per
   tick), so latches, oscillators and clocked circuits behave properly.
-  Run/pause with SPACE, cycle tick speed with the SPD button.
-- **Autosave** — your circuit is saved to `~/.logix/autosave.json` every
-  ~2 s and restored on the next launch. SAVE/LOAD (`ctrl-s` / `ctrl-o`)
-  manage explicit `.json` files.
-- **Demo circuit** (`ctrl-d` or DEMO) — a half adder, a blinking loop and a
-  **NAND SR-latch** memory (press SET/RESET, the LED remembers).
-- **Compile circuits into ICs** — MAKE IC turns the whole canvas into a named,
-  described chip whose pins are just its INPUT/BUTTONs and LEDs. ICs are saved
-  to `~/.logix/ics/<name>.json` and appear in the palette's IC LIBRARY on the
-  next launch. ICs nest inside other ICs.
-- **LED matrix display** — addressable framebuffer output: X/Y address bits,
-  DATA and WRITE pins; the image persists until rewritten. Right-click to
-  resize to any WxH up to 64x64 (`32x32`, `8x8`, …).
-- **Built-in multiplexer ICs** — MUX-2:1, MUX-4:1 and MUX-8:1 in the IC
-  library, compiled from real gates (S0 is the LSB).
-- **Custom clock speeds** — right-click a CLOCK to open a speed menu with
-  presets from 0.1 ms to 5 s, or type any period/frequency
-  (`0.1ms`, `250us`, `10hz`, `2khz`…). Periods faster than the simulation
-  tick alias to the tick rate.
-- Keyboard: `delete`/`backspace` removes the selected component,
-  `escape` cancels wiring/selection.
+  **NO LAG mode** settles gates instantly for combinational circuits.
+- **Compile circuits into ICs** — MAKE IC turns the canvas into a named,
+  described chip (INPUT/BUTTONs become input pins, LEDs become output pins).
+  Saved to `~/.logix/ics/` and shown in the palette's IC LIBRARY.
+  Built-in **MUX-2:1 / MUX-4:1 / MUX-8:1** multiplexers; ICs nest inside ICs.
+- **Autosave** every ~2 s to `~/.logix/autosave.json`, restored on launch.
+- **Demo pack** — 9 ready-made circuits (half adder, SR-latch memory,
+  full adder, mux selector, matrix painter, 7-segment, oscillators,
+  embedded-IC usage, clock divider chain).
 
 ## Controls
 
-| Action                      | Input                                   |
-| --------------------------- | --------------------------------------- |
-| Place component             | click an entry in the left palette      |
-| Move component              | drag it                                 |
-| Toggle INPUT (0 ⇄ 1)        | quick click on the component            |
-| Change CLOCK period         | quick click on the clock                |
-| Wire pins                   | drag pin → pin, or click pin then pin   |
-| Cut a wire                  | right-click on the wire                 |
-| Duplicate selection         | `d`                                     |
-| Cancel wiring               | `esc` or click empty canvas             |
-| Pan                         | drag empty canvas                       |
-| Zoom                        | mouse wheel (cursor-anchored), + / − / 1:1 / FIT buttons, `f` |
-| Delete component            | right-click, or select + `delete`       |
-| Run / pause                 | `space` or RUN button                   |
+| Action                        | Input                                        |
+| ----------------------------- | -------------------------------------------- |
+| Place component               | click an entry in the left palette           |
+| Move component                | drag it                                      |
+| Toggle INPUT (0 ⇄ 1)          | quick click                                  |
+| Hold BUTTON                   | press and hold                               |
+| Cycle clock presets           | quick click the clock                        |
+| Custom clock speed            | right-click clock → `0.1ms`, `10hz`, `2khz`… |
+| Resize LED matrix             | right-click matrix → `32x32`, `8x8`…         |
+| Wire pins                     | drag pin → pin (or click pin, then pin)      |
+| Cut a wire                    | right-click the wire                         |
+| Delete a component            | right-click body, or select + `delete`       |
+| Duplicate selection           | `d`                                          |
+| Pan / zoom                    | drag empty space / wheel + `+ − 1:1 FIT`     |
+| Run / pause                   | `space`                                      |
+| Save / load                   | `ctrl-s` / `ctrl-o`                          |
+| Cancel wiring / menus         | `esc`                                        |
+
+## Demo pack
+
+`dist/demos/` (also zipped in releases) contains 9 circuits to LOAD:
+
+`01-half-adder` · `02-sr-latch-memory` · `03-full-adder` · `04-mux-selector`
+· `05-led-matrix-painter` · `06-seven-segment` · `07-oscillators`
+· `08-ic-inception` · `09-clock-divider`
+
+or run one directly: `logix demos/02-sr-latch-memory.json`
 
 ## Building
 
 ```sh
-cargo build --release          # Linux binary
+cargo build --release        # Linux binary -> target/release/logix
 ```
 
 ### Windows `.exe` (cross-compiled from Linux)
@@ -73,22 +74,24 @@ cargo build --release --target x86_64-pc-windows-gnullvm
 # -> target/x86_64-pc-windows-gnullvm/release/logix.exe
 ```
 
-`.cargo/config.toml` already wires up the gnullvm linker, the static unwinder
-(no `libunwind.dll` dependency) and a DPI-awareness manifest
-(`vendor/winres/gpui-res.o`, built once with llvm-mingw's `windres`).
+`.cargo/config.toml` already wires up the gnullvm linker, the static
+unwinder (no `libunwind.dll` dependency) and a DPI-awareness manifest.
 gpui is vendored under `vendor/patches/gpui` so its DirectX shaders compile
-at runtime on the target (no fxc.exe needed) — see `[patch.crates-io]` in
-`Cargo.toml`. Requires Windows 10 1903+ (any 2020s-era Windows).
+at runtime on the target (no fxc.exe needed when cross-compiling).
+Requires Windows 10 1903+.
 
-A ready-made `dist/logix-windows.zip` is included.
+Ready-made Windows build: `dist/logix-windows.zip` (also attached to
+releases).
 
 ## Project layout
 
 ```
-src/main.rs    app entry, window creation, key bindings
-src/circuit.rs data model, geometry, discrete-time simulation engine, JSON
-src/theme.rs   colours
-src/ui.rs      toolbar, palette, canvas rendering, mouse/wiring interactions
+src/main.rs     app entry, window creation, key bindings
+src/circuit.rs  data model, geometry, simulation engine, IC compiler, JSON
+src/theme.rs    colours
+src/ui.rs       toolbar, palette, canvas rendering, wiring, menus, dialogs
+vendor/patches/ vendored gpui (runtime-shader patch) + xattr fix
+dist/demos/     demo circuits
 ```
 
 ## Simulation model
@@ -101,5 +104,10 @@ Every simulation tick (default 80 ms):
 3. every gate re-evaluates its output from its current inputs.
 
 Each gate therefore has a **one-tick propagation delay**, which makes
-feedback loops (e.g. a NOT gate wired to itself → blinker, SR latches)
-well-defined and fun to watch.
+feedback loops (NOT loop → blinker, NAND SR-latches) well-defined.
+**NO LAG mode** instead iterates the whole circuit to a fixed point so
+combinational outputs settle instantly.
+
+## License
+
+MIT — see [LICENSE](LICENSE).
