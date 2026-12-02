@@ -25,7 +25,10 @@ pub struct LogixApp {
     pending_from: Option<PinRef>,
     pending_end: Point<Pixels>,
     dragging: Option<DragState>,
+    /// Window position where the pan gesture started.
     panning_from: Option<Point<Pixels>>,
+    /// Pan offset when the pan gesture started (screen pixels).
+    panning_start_pan: Point<Pixels>,
     pan: Point<Pixels>,
     running: bool,
     tick_ms: u64,
@@ -95,6 +98,7 @@ impl LogixApp {
             pending_end: point(px(0.), px(0.)),
             dragging: None,
             panning_from: None,
+            panning_start_pan: point(px(0.), px(0.)),
             pan: point(px(0.), px(0.)),
             running: true,
             tick_ms: 80,
@@ -216,6 +220,36 @@ impl LogixApp {
         cx.notify();
     }
 
+    /// Fit the whole circuit in view and centre it.
+    fn fit_view(&mut self, cx: &mut Context<Self>) {
+        let Some(b) = *self.canvas_bounds.borrow() else { return };
+        if self.circuit.components.is_empty() {
+            self.zoom = 1.;
+            self.pan = point(px(0.), px(0.));
+            self.status = "Canvas centred".into();
+            cx.notify();
+            return;
+        }
+        let (mut min_x, mut min_y, mut max_x, mut max_y) =
+            (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for comp in self.circuit.components.values() {
+            let (w, h) = kind_size(comp.kind);
+            min_x = min_x.min(comp.x);
+            min_y = min_y.min(comp.y);
+            max_x = max_x.max(comp.x + w);
+            max_y = max_y.max(comp.y + h);
+        }
+        let (zoom, pan) = fit_transform(
+            (min_x, min_y),
+            (max_x, max_y),
+            (f32::from(b.size.width), f32::from(b.size.height)),
+        );
+        self.zoom = zoom;
+        self.pan = point(px(pan.0), px(pan.1));
+        self.status = "Circuit fitted & centred".into();
+        cx.notify();
+    }
+
     fn canvas_scroll(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
         let dy = match ev.delta {
             ScrollDelta::Pixels(p) => f32::from(p.y),
@@ -255,7 +289,8 @@ impl LogixApp {
                     self.status = "Wire cancelled".into();
                 } else {
                     self.selected = None;
-                    self.panning_from = Some(c);
+                    self.panning_from = Some(ev.position);
+                    self.panning_start_pan = self.pan;
                 }
                 cx.notify();
             }
@@ -843,6 +878,9 @@ impl LogixApp {
                 this.status = "Zoom reset".into();
                 cx.notify();
             }))
+            .child(self.tool_button("btn-fit", "FIT", ButtonStyle::Default, cx, |this, cx| {
+                this.fit_view(cx);
+            }))
             .child(div().w_2())
             .child(self.tool_button("btn-demo", "DEMO", ButtonStyle::Default, cx, |this, cx| {
                 this.do_load_demo(cx);
@@ -1411,6 +1449,46 @@ fn paint_gate_symbol(
         if let Ok(path) = arc.build() {
             window.paint_path(path, color);
         }
+    }
+}
+
+/// Pure math for "fit bounding box into viewport": returns (zoom, pan).
+fn fit_transform(min: (f32, f32), max: (f32, f32), viewport: (f32, f32)) -> (f32, (f32, f32)) {
+    let margin = 64.;
+    let bw = (max.0 - min.0).max(1.);
+    let bh = (max.1 - min.1).max(1.);
+    let zoom = ((viewport.0 - 2. * margin) / bw)
+        .min((viewport.1 - 2. * margin) / bh)
+        .clamp(0.3, 2.5);
+    let pan = (
+        viewport.0 / 2. - (min.0 + max.0) / 2. * zoom,
+        viewport.1 / 2. - (min.1 + max.1) / 2. * zoom,
+    );
+    (zoom, pan)
+}
+
+#[cfg(test)]
+mod ui_tests {
+    use super::fit_transform;
+
+    #[test]
+    fn fit_centers_and_scales() {
+        // 100x100 circuit in a 600x400 viewport
+        let (zoom, pan) = fit_transform((0., 0.), (100., 100.), (600., 400.));
+        assert!((zoom - 2.5).abs() < 1e-3, "clamped to max zoom, got {zoom}");
+        assert!((pan.0 - 175.).abs() < 1e-3, "centred horizontally");
+        assert!((pan.1 - 75.).abs() < 1e-3, "centred vertically");
+        // top-left of the bbox lands at viewport centre minus half its size
+        let left = pan.0; // bbox min is (0,0) so screen x of bbox left == pan.0
+        let right = pan.0 + 100. * zoom;
+        assert!((right - (600. + left)) / 2. - left < 1e-3);
+    }
+
+    #[test]
+    fn fit_large_circuit_zooms_out() {
+        // 4000x1000 circuit in a 1000x600 viewport -> zoom hits the 0.3 floor
+        let (zoom, _) = fit_transform((0., 0.), (4000., 1000.), (1000., 600.));
+        assert!((zoom - 0.3).abs() < 1e-3, "clamped to min zoom, got {zoom}");
     }
 }
 

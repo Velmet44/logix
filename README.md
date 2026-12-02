@@ -39,7 +39,7 @@ framework behind Zed).
 | Duplicate selection         | `d`                                     |
 | Cancel wiring               | `esc` or click empty canvas             |
 | Pan                         | drag empty canvas                       |
-| Zoom                        | mouse wheel (cursor-anchored), + / − / 1:1 buttons |
+| Zoom                        | mouse wheel (cursor-anchored), + / − / 1:1 / FIT buttons, `f` |
 | Delete component            | right-click, or select + `delete`       |
 | Run / pause                 | `space` or RUN button                   |
 

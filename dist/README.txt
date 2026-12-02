@@ -16,6 +16,7 @@ QUICK CONTROLS
   - Drag pin -> pin to wire (or click pin, then pin)
   - Drag empty space to pan, drag gates to move
   - Right-click a wire to cut it, right-click a gate to delete
-  - SPACE run/pause, DEL delete selection, ESC cancel, D duplicate
+  - Wheel zooms around the cursor, + / - / 1:1 / FIT buttons in the toolbar
+  - SPACE run/pause, DEL delete selection, ESC cancel, D duplicate, F fit
   - Ctrl+S save, Ctrl+O load, DEMO loads a sample circuit
   - Circuits autosave to %USERPROFILE%\.logix\autosave.json
