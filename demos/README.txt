@@ -7,7 +7,7 @@ Load any of these with LOAD (ctrl+O) in logix, or run:
 02-sr-latch-memory.json     NAND memory: press SET or RESET once, the LED
                             remembers until you press the other one.
 03-full-adder.json          A+B+Cin -> SUM, COUT from gates.
-04-mux-selector.json        Built-in MUX-4:1 IC. D1 is on, S0 on -> its LED.
+04-mux-selector.json        MUX-4:1 IC (embedded in the file). D1 is on, S0 on -> its LED.
 05-led-matrix-painter.json  8x8 framebuffer with a pre-drawn heart. Set X/Y
                             address pins, DATA, then hold the WRITE button.
 06-seven-segment.json       7-segment hex display driven by 4 toggles.

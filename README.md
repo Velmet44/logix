@@ -18,10 +18,10 @@ compile your circuits into reusable ICs, and drive LED matrices and
 - **Live simulation** — discrete tick-based propagation (one gate delay per
   tick), so latches, oscillators and clocked circuits behave properly.
   **NO LAG mode** settles gates instantly for combinational circuits.
-- **Compile circuits into ICs** — MAKE IC turns the canvas into a named,
-  described chip (INPUT/BUTTONs become input pins, LEDs become output pins).
-  Saved to `~/.logix/ics/` and shown in the palette's IC LIBRARY.
-  Built-in **MUX-2:1 / MUX-4:1 / MUX-8:1** multiplexers; ICs nest inside ICs.
+- **Compile circuits into ICs** — select components and Convert to IC: INPUTs/
+  BUTTONs become input pins, LEDs become output pins. Saved as `.lic`
+  (global library or inside the open project), opened for editing, and live
+  in every circuit that uses it. ICs nest inside ICs.
 - **Autosave** every ~2 s to `~/.logix/autosave.json`, restored on launch.
 - **Demo pack** — 9 ready-made circuits (half adder, SR-latch memory,
   full adder, mux selector, matrix painter, 7-segment, oscillators,

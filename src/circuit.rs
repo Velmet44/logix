@@ -363,7 +363,9 @@ pub enum IcScope {
     Project,
     /// A globally installed IC (`%USERPROFILE%\.logix\ics\`).
     Global,
-    /// A built-in IC (MUX family); matched by name.
+    /// Retired scope: no built-ins ship anymore. Kept so old files that
+    /// reference one still deserialize — they fall back to their embedded
+    /// snapshot.
     Builtin,
 }
 
@@ -478,115 +480,6 @@ pub fn compile_ic(mut inner: Circuit, name: String, description: String) -> Resu
         output_labels,
         inner: Box::new(inner),
     })
-}
-
-/// Built-in library ICs: multiplexers built from real gates.
-pub fn builtin_ics() -> Vec<IcDef> {
-    let mut out = Vec::new();
-    for data_count in [2usize, 4, 8] {
-        if let Ok(mut def) = build_mux(data_count) {
-            // Deterministic identity so references survive restarts.
-            def.id = def.name.clone();
-            out.push(def);
-        }
-    }
-    out
-}
-
-/// Generate a 2^n:1 multiplexer as a compiled IC. Select bits: S0 is the LSB.
-pub fn build_mux(data_count: usize) -> Result<IcDef, String> {
-    if !data_count.is_power_of_two() || data_count < 2 {
-        return Err("data count must be a power of two >= 2".into());
-    }
-    let sel_count = data_count.ilog2() as usize;
-    let mut c = Circuit::empty();
-
-    // Boundary inputs: D0..D(n-1) on top, S0..S(n-1) below.
-    let mut d_ids = Vec::new();
-    for i in 0..data_count {
-        d_ids.push(c.add(Kind::Input, 20., 20. + i as f32 * 40.));
-    }
-    let mut s_ids = Vec::new();
-    for j in 0..sel_count {
-        s_ids.push(c.add(
-            Kind::Input,
-            20.,
-            20. + (data_count + j) as f32 * 40. + 40.,
-        ));
-    }
-
-    // Inverted select literals.
-    let mut s_lit: Vec<Vec<CompId>> = Vec::new(); // [select j][literal 0/1]
-    for &sid in &s_ids {
-        let not = c.add(Kind::Not, 100., 0.);
-        c.connect(out_pin(sid), in_pin(not, 0)).unwrap();
-        s_lit.push(vec![sid, not]); // [high, low]
-    }
-
-    // One selection term per data input: AND over the select literals,
-    // chained through 2-input ANDs. bit j of i selects high/low literal.
-    let mut terms = Vec::new();
-    for (i, &did) in d_ids.iter().enumerate() {
-        let mut lits: Vec<CompId> = (0..sel_count)
-            .map(|j| s_lit[j][(((i >> j) & 1) == 0) as usize])
-            .collect();
-        // chain: a = AND(l0, l1); a = AND(a, l2)...
-        let mut acc = lits.remove(0);
-        let mut y = 20. + i as f32 * 40.;
-        while let Some(next) = lits.pop() {
-            let and = c.add(Kind::And, 180. + lits.len() as f32 * 60., y);
-            c.connect(out_pin(acc), in_pin(and, 0)).unwrap();
-            c.connect(out_pin(next), in_pin(and, 1)).unwrap();
-            acc = and;
-            y += 20.;
-        }
-        // data term: AND(D_i, acc)
-        let d_and = c.add(Kind::And, 380., y);
-        c.connect(out_pin(did), in_pin(d_and, 0)).unwrap();
-        c.connect(out_pin(acc), in_pin(d_and, 1)).unwrap();
-        terms.push(d_and);
-    }
-
-    // OR-chain the terms.
-    let mut acc = terms[0];
-    let mut x = 520.;
-    for t in &terms[1..] {
-        let or = c.add(Kind::Or, x, 20.);
-        c.connect(out_pin(acc), in_pin(or, 0)).unwrap();
-        c.connect(out_pin(*t), in_pin(or, 1)).unwrap();
-        acc = or;
-        x += 80.;
-    }
-    let led = c.add(Kind::Led, x, 20.);
-    c.connect(out_pin(acc), in_pin(led, 0)).unwrap();
-    c.settle(4);
-
-    let sel_names: Vec<String> = (0..sel_count).map(|j| format!("S{}", j)).collect();
-    let desc = if sel_count == 1 {
-        format!(
-            "{}:1 multiplexer — DATA D0..D{} selected by S0",
-            data_count,
-            data_count - 1
-        )
-    } else {
-        format!(
-            "{}:1 multiplexer — DATA D0..D{} selected by bits S{}..S0 (S0 = LSB)",
-            data_count,
-            data_count - 1,
-            sel_count - 1
-        )
-    };
-    let mut input_ids = d_ids.clone();
-    input_ids.extend(&s_ids);
-    let mut input_labels: Vec<String> = (0..data_count).map(|i| format!("D{}", i)).collect();
-    input_labels.extend(sel_names);
-
-    let def = compile_ic(c, format!("MUX-{}:1", data_count), desc)?;
-    // compile_ic derives boundary order by position; force our explicit order.
-    let mut fixed = def;
-    fixed.input_ids = input_ids.clone();
-    fixed.input_labels = input_labels.clone();
-    Ok(fixed)
 }
 
 pub fn out_pin(comp: CompId) -> PinRef {
@@ -1342,52 +1235,6 @@ mod ic_tests {
 #[cfg(test)]
 mod mux_matrix_tests {
     use super::*;
-
-    #[test]
-    fn builtin_muxes_valid() {
-        let b = builtin_ics();
-        assert_eq!(b.len(), 3);
-        for def in &b {
-            assert_eq!(def.num_outputs(), 1);
-            assert!(def.num_inputs() >= 3);
-            for &id in def.input_ids.iter().chain(&def.output_ids) {
-                assert!(def.inner.components.contains_key(&id));
-            }
-        }
-    }
-
-    #[test]
-    fn mux4_selects_data() {
-        let def = builtin_ics().into_iter().find(|d| d.name == "MUX-4:1").unwrap();
-        let mut outer = Circuit::empty();
-        let d: Vec<CompId> = (0..4).map(|_| outer.add(Kind::Input, 0., 0.)).collect();
-        let s: Vec<CompId> = (0..2).map(|_| outer.add(Kind::Input, 0., 0.)).collect();
-        let mux = outer.add_ic(def, 300., 0.);
-        for (i, &id) in d.iter().enumerate() {
-            outer.connect(out_pin(id), in_pin(mux, i)).unwrap();
-        }
-        for (j, &id) in s.iter().enumerate() {
-            outer.connect(out_pin(id), in_pin(mux, 4 + j)).unwrap();
-        }
-        let set = |o: &mut Circuit, ids: &[CompId], vals: &[bool]| {
-            for (id, v) in ids.iter().zip(vals) {
-                if *v != o.components.get(id).unwrap().state {
-                    o.toggle_input(*id);
-                }
-            }
-        };
-        // all data low except D2; select = 10 (binary, S1=1 S0=0) -> D2
-        set(&mut outer, &d, &[false, false, true, false]);
-        set(&mut outer, &s, &[false, false]); // S1=0 S0=0 -> D0
-        outer.settle(10);
-        assert_eq!(outer.pin_value(out_pin(mux)), Some(false));
-        set(&mut outer, &s, &[false, true]); // S0=0 S1=1 -> D2
-        outer.settle(10);
-        assert_eq!(outer.pin_value(out_pin(mux)), Some(true));
-        set(&mut outer, &s, &[true, false]); // S0=1 S1=0 -> D1
-        outer.settle(10);
-        assert_eq!(outer.pin_value(out_pin(mux)), Some(false));
-    }
 
     #[test]
     fn matrix_writes_pixels() {

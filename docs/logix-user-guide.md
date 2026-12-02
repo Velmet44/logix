@@ -53,16 +53,15 @@ Pins (left side): `X0..Xn` address bits, `Y0..Ym` address bits, `D` data,
 - Bubble on the output = inverted (NAND/NOR/XNOR/NOT).
 
 ### IC  🟡 (compiled chips)
-Three ways to get one:
-1. **MAKE IC** — turns the *whole current canvas* into a chip. Give it a
-   name + description; every INPUT/BUTTON becomes an input pin (I1, I2…,
-   ordered top→bottom) and every LED becomes an output pin (O1, O2…).
-   The IC is saved to `~/.logix/ics/<name>.json`, placed on the canvas
-   and added to the palette's **IC LIBRARY**.
-2. **Built-ins** — the library ships with **MUX-2:1, MUX-4:1, MUX-8:1**
-   multiplexers (D0..Dn data, S0..Sn select, S0 = LSB).
-3. **Your own** — everything in `~/.logix/ics/` appears in the library on
-   startup. ICs can be nested inside other ICs.
+Two ways to get one:
+1. **Convert selection to IC** — select components and press `C` (or the
+   CONVERT button). INPUTs/BUTTONs become input pins, LEDs become output
+   pins. You pick the destination: the **global library**
+   (`~/.logix/ics/<name>.lic`) or the **open project**. The `.lic` opens
+   for editing, and saving it updates every circuit using that IC.
+2. **Your own files** — everything in `~/.logix/ics/` plus every `.lic`
+   anywhere in the open project appears in the IC browser. ICs can be
+   nested inside other ICs.
 
 ---
 
@@ -133,6 +132,6 @@ Wires are **green when the signal is high**, gray-blue when low.
 - **SR latch**: two NANDs cross-coupled, inverted BUTTONs on the inputs.
 - **Paint on the matrix**: toggles on X/Y address pins + DATA + a BUTTON
   on WRITE — set the address, flip DATA, press WRITE, repeat.
-- **Multiplexer**: MUX-4:1 with 4 toggles on the data pins and 2 toggles
-  on the selects.
+- **Multiplexer**: build one from AND/OR/NOT gates, select it, convert to an
+  IC — data pins D0..Dn, select pins S0..Sn.
 - **Oscillator**: NOT gate with its output wired back into its input.

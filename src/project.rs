@@ -393,21 +393,13 @@ pub struct Library {
 }
 
 impl Library {
-    /// Built-ins first, then global dir, then the open project (recursive).
+    /// Global dir first, then the open project (recursive). Built-ins were
+    /// retired; old `Builtin`-scoped references resolve via resolve_legacy
+    /// or fall back to their embedded snapshot.
     /// `global_dir` is a parameter (production: the `~/.logix/ics` dir) so
     /// tests can point it at a temp folder.
     pub fn load(project: Option<&Project>, global_dir: &Path) -> Self {
         let mut entries = Vec::new();
-        for def in crate::circuit::builtin_ics() {
-            entries.push(IcEntry {
-                id: def.id.clone(),
-                name: def.name.clone(),
-                description: def.description.clone(),
-                scope: IcScope::Builtin,
-                path: None,
-                def,
-            });
-        }
         entries.extend(load_ic_dir(global_dir, IcScope::Global));
         if let Some(proj) = project {
             for entry in proj.ic_index() {
@@ -417,9 +409,10 @@ impl Library {
         Library { entries }
     }
 
-    /// Resolve an instance reference. Built-ins match by id (= name);
-    /// project/global match by UUID. Legacy files predate stable ids, so
-    /// use `resolve_legacy` (by embedded display name) for those.
+    /// Resolve an instance reference. Project/global match by UUID; the
+    /// retired `Builtin` scope matches by id (= the old MUX name).
+    /// Legacy files predate stable ids, so use `resolve_legacy` (by embedded
+    /// display name) for those.
     pub fn resolve(&self, source: &IcSource) -> Option<&IcEntry> {
         if source.id.is_empty() {
             return None;
@@ -855,8 +848,7 @@ mod tests {
         let proj = Project::open(dir.clone()).unwrap();
         let global = tmp_root("global");
         let lib = Library::load(Some(&proj), &global);
-        // builtin + 1 project entry
-        assert!(lib.entries.iter().any(|e| e.scope == IcScope::Builtin && e.name == "MUX-2:1"));
+        assert!(lib.entries.iter().any(|e| e.scope == IcScope::Project && e.name == "CHIP"));
         let found = lib.by_id(IcScope::Project, &id).expect("project IC indexed");
         assert_eq!(found.def.num_inputs(), 1);
         assert!(lib.resolve(&IcSource { scope: IcScope::Project, id: id.clone() }).is_some());

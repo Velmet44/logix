@@ -603,7 +603,7 @@ impl LogixApp {
             }
         }
 
-        // Visual-verification hook: matrix with a pattern + a MUX instance.
+        // Visual-verification hook: matrix with a pattern.
         if std::env::var("LOGIX_MATRIX").is_ok() {
             let m = app.circuit.add(Kind::Matrix, 700., 420.);
             app.circuit.resize_matrix(m, 16, 16);
@@ -617,10 +617,7 @@ impl LogixApp {
                     }
                 }
             }
-            if let Some(def) = app.library.iter().find(|d| d.name == "MUX-4:1").cloned() {
-                app.circuit.add_ic(def, 700., 140.);
-            }
-            app.status = "MATRIX/MUX preview loaded".into();
+            app.status = "MATRIX preview loaded".into();
         }
 
         // Simulation loop: fixed-rate ticks while running + periodic autosave.
@@ -4727,6 +4724,15 @@ impl LogixApp {
             panel = panel.child(group("PROJECT", proj_defs));
         }
         panel = panel.child(group("GLOBAL", global_defs));
+        if self.ic_lib.entries.is_empty() {
+            panel = panel.child(
+                div()
+                    .child("No ICs yet — select components and press C to convert them into one.")
+                    .text_size(px(10.))
+                    .text_color(alpha(col(DIM), 0.7))
+                    .px_1(),
+            );
+        }
         panel.into_any_element()
     }
 
