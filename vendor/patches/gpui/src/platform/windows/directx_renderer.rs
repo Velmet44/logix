@@ -1394,7 +1394,7 @@ pub(crate) mod shader_resources {
     use windows::{
         Win32::Graphics::Direct3D::{
             Fxc::{D3DCOMPILE_DEBUG, D3DCOMPILE_SKIP_OPTIMIZATION, D3DCompile},
-            ID3DBlob, ID3DInclude, ID3DInclude_Impl, D3D_INCLUDE_TYPE,
+            ID3DBlob,
         },
         core::PCSTR,
     };
@@ -1439,61 +1439,33 @@ pub(crate) mod shader_resources {
         }
     }
 
-    const ALPHA_CORRECTION_HLSL: &[u8] = include_bytes!("alpha_correction.hlsl");
-
-    /// Serves `#include`d HLSL chunks from bytes embedded in the exe, so the
-    /// app never depends on shader source files existing next to it.
-    /// (`shaders.hlsl` and `color_text_raster.hlsl` both start with
-    /// `#include "alpha_correction.hlsl"`.)
-    #[windows::core::implement(ID3DInclude)]
-    struct EmbeddedInclude;
-
-    #[allow(non_snake_case)]
-    impl ID3DInclude_Impl for EmbeddedInclude_Impl {
-        fn Open(
-            &self,
-            _includetype: D3D_INCLUDE_TYPE,
-            pfilename: &PCSTR,
-            _pparentdata: *const ::core::ffi::c_void,
-            ppdata: *mut *mut ::core::ffi::c_void,
-            pbytes: *mut u32,
-        ) -> windows::core::Result<()> {
-            let name = unsafe {
-                ::core::ffi::CStr::from_ptr(pfilename.0 as *const ::core::ffi::c_char)
-            }
-            .to_string_lossy();
-            let source: &[u8] = if name.ends_with("alpha_correction.hlsl") {
-                ALPHA_CORRECTION_HLSL
-            } else {
-                return Err(windows::core::Error::from(
-                    windows::Win32::Foundation::E_FAIL,
-                ));
-            };
-            unsafe {
-                *ppdata = source.as_ptr() as *mut ::core::ffi::c_void;
-                *pbytes = source.len() as u32;
-            }
-            Ok(())
-        }
-
-        fn Close(&self, _pdata: *const ::core::ffi::c_void) -> windows::core::Result<()> {
-            // Nothing to free: the bytes live in the exe image.
-            Ok(())
-        }
-    }
+    const ALPHA_CORRECTION_HLSL: &str = include_str!("alpha_correction.hlsl");
+    /// The single `#include` line both shader files open with. It is
+    /// resolved textually (see below) so the compiled source is
+    /// self-contained.
+    const INCLUDE_LINE: &str = "#include \"alpha_correction.hlsl\"";
 
     pub(super) fn build_shader_blob(entry: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
         unsafe {
+            use windows::Win32::Graphics::{
+                Direct3D::ID3DInclude, Hlsl::D3D_COMPILE_STANDARD_FILE_INCLUDE,
+            };
+
             // NOTE: the HLSL source is embedded at compile time. A previous
             // version loaded it via D3DCompileFromFile with a CARGO_MANIFEST_DIR
             // path baked in at build time, which cannot exist on an end-user
             // machine — the app then died at startup with
             // "Error creating DirectWriteTextSystem".
-            let source: &'static str = if matches!(entry, ShaderModule::EmojiRasterization) {
+            let base: &'static str = if matches!(entry, ShaderModule::EmojiRasterization) {
                 include_str!("color_text_raster.hlsl")
             } else {
                 include_str!("shaders.hlsl")
             };
+            // Resolve the `#include` textually: after this substitution the
+            // source is self-contained, so the stock file-include handler
+            // below is never actually invoked (in-memory sources have no
+            // directory to resolve relative includes from).
+            let source = base.replacen(INCLUDE_LINE, ALPHA_CORRECTION_HLSL, 1);
 
             let entry = format!(
                 "{}_{}\0",
@@ -1514,15 +1486,20 @@ pub(crate) mod shader_resources {
             let entry_point = PCSTR::from_raw(entry.as_ptr());
             let target_cstr = PCSTR::from_raw(target.as_ptr());
 
-            // Includes are served from embedded bytes (no shader files ship).
-            let include_handler: ID3DInclude = EmbeddedInclude.into();
+            // Stock handler: never invoked (no #includes remain), but the
+            // API requires one. (This is the same sentinel the code used
+            // before; transmuting the constant is how this call site has
+            // always passed it.)
+            let include_handler = &std::mem::transmute::<usize, ID3DInclude>(
+                D3D_COMPILE_STANDARD_FILE_INCLUDE as usize,
+            );
 
             let ret = D3DCompile(
                 source.as_ptr() as *const _,
                 source.len(),
                 PCSTR::null(),
                 None,
-                &include_handler,
+                include_handler,
                 entry_point,
                 target_cstr,
                 D3DCOMPILE_DEBUG | D3DCOMPILE_SKIP_OPTIMIZATION,
