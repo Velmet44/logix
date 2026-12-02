@@ -1,0 +1,86 @@
+name: release-latest
+on:
+  push:
+    branches: [master]
+
+permissions:
+  contents: write # move the `latest` tag and upload release assets
+
+concurrency:
+  group: release-latest
+  cancel-in-progress: true
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --locked --release
+
+      - name: Stage distribution files
+        run: |
+          New-Item -ItemType Directory dist -Force
+          Copy-Item target\release\logix.exe dist\
+          Copy-Item -Recurse demos dist\
+          Copy-Item docs\logix-user-guide.md, docs\windows-README.txt dist\
+          Compress-Archive -Path dist\* logix-windows.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: logix-windows
+          path: logix-windows.zip
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux system dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libxcb1-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev wayland-protocols \
+            libegl1-mesa-dev libgl1-mesa-dev libfontconfig1-dev
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build (release)
+        run: cargo build --locked --release
+
+      - name: Stage distribution files
+        run: |
+          mkdir -p dist
+          cp target/release/logix dist/
+          cp -r demos docs/logix-user-guide.md dist/
+          tar czf logix-linux.tar.gz -C dist logix demos logix-user-guide.md
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: logix-linux
+          path: logix-linux.tar.gz
+
+  publish:
+    needs: [build-windows, build-linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish rolling `latest` release
+        run: |
+          ls -la artifacts/
+          gh release delete latest --cleanup-tag -y || true
+          gh release create latest artifacts/* \
+            --title "Latest build (master)" \
+            --prerelease \
+            --notes "Rolling build from master (${GITHUB_SHA}). Rebuilt and replaced on every push to master."
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
