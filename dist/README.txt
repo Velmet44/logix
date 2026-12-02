@@ -17,6 +17,7 @@ QUICK CONTROLS
   - Drag empty space to pan, drag gates to move
   - Right-click a wire to cut it, right-click a gate to delete
   - Wheel zooms around the cursor, + / - / 1:1 / FIT buttons in the toolbar
+  - NO LAG button: instant gate settling (DELAYED = 1-tick gate delays)
   - SPACE run/pause, DEL delete selection, ESC cancel, D duplicate, F fit
   - Ctrl+S save, Ctrl+O load, DEMO loads a sample circuit
   - LED MATRIX: X/Y address + DATA + WRITE pins; right-click to resize (max 64x64)

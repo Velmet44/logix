@@ -680,25 +680,50 @@ impl Circuit {
     }
 
     /// One simulation step. `dt_ms` is the elapsed time for clock components.
+    /// One simulation step. `dt_ms` is the elapsed time for clock components.
     pub fn tick(&mut self, dt_ms: u64) {
+        self.tick_step(dt_ms, true, 1);
+    }
+
+    /// NO LAG mode: settle the whole circuit to a fixed point within a single
+    /// step. Feedback loops are bounded (they freeze instead of oscillating).
+    pub fn tick_instant(&mut self, dt_ms: u64) {
+        self.tick_step(dt_ms, true, 64);
+    }
+
+    fn tick_step(&mut self, dt_ms: u64, advance_clocks: bool, passes: u32) {
         self.tick = self.tick.wrapping_add(1);
 
-        // Clocks advance on their own (µs resolution; periods faster than the
-        // tick simply toggle every tick — aliasing is documented in the UI).
-        for c in self.components.values_mut() {
-            if c.kind == Kind::Clock {
-                let period_us = if c.period_us > 0 {
-                    c.period_us
-                } else {
-                    c.period_ms.max(1) * 1000
-                };
-                c.acc_ms += dt_ms * 1000;
-                if c.acc_ms >= period_us {
-                    c.acc_ms %= period_us.max(1);
-                    c.state = !c.state;
+        // Clocks advance exactly once per step.
+        if advance_clocks {
+            for c in self.components.values_mut() {
+                if c.kind == Kind::Clock {
+                    let period_us = if c.period_us > 0 {
+                        c.period_us
+                    } else {
+                        c.period_ms.max(1) * 1000
+                    };
+                    c.acc_ms += dt_ms * 1000;
+                    if c.acc_ms >= period_us {
+                        c.acc_ms %= period_us.max(1);
+                        c.state = !c.state;
+                    }
                 }
             }
         }
+
+        for pass in 0..passes {
+            let first = pass == 0;
+            let changed = self.step_once(dt_ms, advance_clocks && first);
+            if !changed {
+                break;
+            }
+        }
+    }
+
+    /// One propagate+evaluate pass. Returns true if any signal changed.
+    fn step_once(&mut self, dt_ms: u64, advance_inner_clocks: bool) -> bool {
+        let mut changed = false;
 
         // Push output values through wires into destination inputs.
         let driven: Vec<(PinRef, bool)> = self
@@ -715,8 +740,9 @@ impl Circuit {
             .collect();
         for (to, v) in driven {
             if let Some(c) = self.components.get_mut(&to.comp) {
-                if to.ix < c.inputs.len() {
+                if to.ix < c.inputs.len() && c.inputs[to.ix] != v {
                     c.inputs[to.ix] = v;
+                    changed = true;
                 }
             }
         }
@@ -725,18 +751,20 @@ impl Circuit {
         for c in self.components.values_mut() {
             match c.kind {
                 Kind::Ic => {
-                    // Drive the inner boundary inputs from this tick's inputs,
-                    // step the sub-circuit, then latch its LEDs as outputs.
                     let (input_ids, output_ids) = match &c.ic {
                         Some(def) => (def.input_ids.clone(), def.output_ids.clone()),
                         None => (Vec::new(), Vec::new()),
                     };
                     for (i, &cid) in input_ids.iter().enumerate() {
                         if let Some(bc) = c.inner.components.get_mut(&cid) {
-                            bc.state = c.inputs.get(i).copied().unwrap_or(false);
+                            let v = c.inputs.get(i).copied().unwrap_or(false);
+                            if bc.state != v {
+                                bc.state = v;
+                                changed = true;
+                            }
                         }
                     }
-                    c.inner.tick(dt_ms);
+                    c.inner.tick_step(dt_ms, advance_inner_clocks, 64);
                     for (i, &cid) in output_ids.iter().enumerate() {
                         let v = c
                             .inner
@@ -744,8 +772,9 @@ impl Circuit {
                             .get(&cid)
                             .and_then(|oc| oc.inputs.first().copied())
                             .unwrap_or(false);
-                        if i < c.outs.len() {
+                        if i < c.outs.len() && c.outs[i] != v {
                             c.outs[i] = v;
+                            changed = true;
                         }
                     }
                 }
@@ -765,18 +794,33 @@ impl Circuit {
                         );
                         let data = c.inputs.get(nxa + nyb).copied().unwrap_or(false);
                         if x < w && y < h {
-                            c.frame[y * w + x] = data;
+                            let idx = y * w + x;
+                            if c.frame[idx] != data {
+                                c.frame[idx] = data;
+                                changed = true;
+                            }
                         }
                     }
                 }
-                k if k.is_gate() => c.out = c.kind.eval(&c.inputs),
-                k if k.is_stateful() => c.out = c.state,
+                k if k.is_gate() => {
+                    let new_out = c.kind.eval(&c.inputs);
+                    if c.out != new_out {
+                        c.out = new_out;
+                        changed = true;
+                    }
+                }
+                k if k.is_stateful() => {
+                    if c.out != c.state {
+                        c.out = c.state;
+                        changed = true;
+                    }
+                }
                 _ => {}
             }
         }
+        changed
     }
 
-    /// Resize an LED matrix (clears the framebuffer).
     pub fn resize_matrix(&mut self, id: CompId, w: u32, h: u32) {
         if let Some(c) = self.components.get_mut(&id) {
             if c.kind == Kind::Matrix {
@@ -1229,5 +1273,77 @@ mod mux_matrix_tests {
         assert_eq!(comp.frame.len(), 256);
         assert!(comp.frame.iter().all(|&p| !p));
         assert_eq!(comp.num_inputs(), 2 + addr_bits(16) * 2);
+    }
+}
+
+#[cfg(test)]
+mod instant_tests {
+    use super::*;
+
+    #[test]
+    fn instant_settles_chain_in_one_tick() {
+        let build = || {
+            let mut c = Circuit::empty();
+            // LED gets the LOWEST id so it is evaluated before the gates:
+            // in delayed mode this chain really needs 3 ticks.
+            let led = c.add(Kind::Led, 400., 0.);
+            let n3 = c.add(Kind::Not, 300., 0.);
+            let n2 = c.add(Kind::Not, 200., 0.);
+            let n1 = c.add(Kind::Not, 100., 0.);
+            let a = c.add(Kind::Input, 0., 0.);
+            c.connect(out_pin(a), in_pin(n1, 0)).unwrap();
+            c.connect(out_pin(n1), in_pin(n2, 0)).unwrap();
+            c.connect(out_pin(n2), in_pin(n3, 0)).unwrap();
+            c.connect(out_pin(n3), in_pin(led, 0)).unwrap();
+            (c, a, n3)
+        };
+
+        // delayed mode: takes 3 ticks to settle
+        let (mut c, a, n3) = build();
+        c.toggle_input(a);
+        c.tick(16);
+        assert_eq!(c.pin_value(in_pin(&1, 0)), None, "led id is 1");
+        c.tick(16);
+        c.tick(16);
+        assert_eq!(c.pin_value(out_pin(n3)), Some(false), "delayed settles after 3 ticks");
+
+        // instant mode: fully settled in ONE tick
+        let (mut c, a, n3) = build();
+        c.toggle_input(a);
+        c.tick_instant(16);
+        assert_eq!(c.pin_value(out_pin(n3)), Some(false), "instant = no gate delay");
+    }
+
+    #[test]
+    fn instant_latch_holds() {
+        let mut c = Circuit::empty();
+        let set = c.add(Kind::Button, 0., 0.);
+        let reset = c.add(Kind::Button, 0., 80.);
+        let ns = c.add(Kind::Not, 100., 0.);
+        let nr = c.add(Kind::Not, 100., 80.);
+        let l1 = c.add(Kind::Nand, 220., 0.);
+        let l2 = c.add(Kind::Nand, 220., 80.);
+        c.connect(out_pin(set), in_pin(ns, 0)).unwrap();
+        c.connect(out_pin(reset), in_pin(nr, 0)).unwrap();
+        c.connect(out_pin(ns), in_pin(l1, 0)).unwrap();
+        c.connect(out_pin(nr), in_pin(l2, 1)).unwrap();
+        c.connect(out_pin(l1), in_pin(l2, 0)).unwrap();
+        c.connect(out_pin(l2), in_pin(l1, 1)).unwrap();
+
+        c.components.get_mut(&set).unwrap().state = true;
+        c.tick_instant(16);
+        assert_eq!(c.pin_value(out_pin(l1)), Some(true), "instant SET");
+        c.components.get_mut(&set).unwrap().state = false;
+        c.tick_instant(16);
+        assert_eq!(c.pin_value(out_pin(l1)), Some(true), "latch remembers");
+    }
+
+    #[test]
+    fn instant_bounded_with_oscillator() {
+        let mut c = Circuit::empty();
+        let n = c.add(Kind::Not, 0., 0.);
+        c.connect(out_pin(n), in_pin(n, 0)).unwrap();
+        c.tick_instant(16); // must terminate, not hang
+        assert!(c.pin_value(out_pin(n)).is_some());
     }
 }

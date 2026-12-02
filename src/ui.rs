@@ -34,6 +34,7 @@ pub struct LogixApp {
     pan: Point<Pixels>,
     running: bool,
     tick_ms: u64,
+    instant: bool,
     zoom: f32,
     library: Vec<IcDef>,
     dialog: Option<IcDialog>,
@@ -142,6 +143,7 @@ impl LogixApp {
             pan: point(px(0.), px(0.)),
             running: true,
             tick_ms: 80,
+            instant: false,
             zoom: std::env::var("LOGIX_ZOOM")
                 .ok()
                 .and_then(|z| z.parse::<f32>().ok())
@@ -206,9 +208,9 @@ impl LogixApp {
         cx.spawn(async move |this, cx| {
             let mut n: u32 = 0;
             loop {
-                let (running, tick_ms) = this
-                    .update(cx, |a, _| (a.running, a.tick_ms))
-                    .unwrap_or((false, 100));
+                let (running, tick_ms, instant) = this
+                    .update(cx, |a, _| (a.running, a.tick_ms, a.instant))
+                    .unwrap_or((false, 100, false));
                 let dt = if running { tick_ms } else { 60 };
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(dt))
@@ -216,7 +218,11 @@ impl LogixApp {
                 if this
                     .update(cx, |a, cx| {
                         if a.running {
-                            a.circuit.tick(a.tick_ms);
+                            if instant {
+                                a.circuit.tick_instant(a.tick_ms);
+                            } else {
+                                a.circuit.tick(a.tick_ms);
+                            }
                             // Only redraw when any signal actually changed —
                             // keeps static circuits perfectly idle.
                             let sig = sim_signature(&a.circuit);
@@ -511,6 +517,15 @@ impl LogixApp {
         cx.notify();
     }
 
+    /// In NO LAG mode, settle the circuit immediately after an edit.
+    fn settle_now(&mut self, cx: &mut Context<Self>) {
+        if self.instant {
+            self.circuit.tick_instant(0);
+            self.last_sim_sig = sim_signature(&self.circuit);
+            cx.notify();
+        }
+    }
+
     /// A snap-aligned free spot near the centre of the visible canvas.
     fn center_spot(&self, w: f32, h: f32) -> (f32, f32) {
         let b = self
@@ -683,6 +698,7 @@ impl LogixApp {
                         Kind::Input => {
                             self.circuit.toggle_input(d.id);
                             self.status = "Input toggled".into();
+                            self.settle_now(cx);
                         }
                         Kind::Clock => {
                             self.circuit.cycle_clock_period(d.id);
@@ -800,6 +816,7 @@ impl LogixApp {
             Ok(()) => {
                 self.pending_from = None;
                 self.status = "Wire connected".into();
+                self.settle_now(cx);
             }
             Err(e) => {
                 self.pending_from = Some(pref);
@@ -1210,6 +1227,26 @@ impl LogixApp {
             .child(self.tool_button("btn-speed", speed_label, ButtonStyle::Default, cx, |this, cx| {
                 this.do_cycle_speed(cx);
             }))
+            .child(self.tool_button(
+                "btn-nolag",
+                if self.instant { "NO LAG" } else { "DELAY" },
+                if self.instant {
+                    ButtonStyle::Primary
+                } else {
+                    ButtonStyle::Default
+                },
+                cx,
+                |this, cx| {
+                    this.instant = !this.instant;
+                    this.status = if this.instant {
+                        "NO LAG: gates settle instantly (feedback loops freeze)"
+                            .into()
+                    } else {
+                        "DELAYED: one gate delay per tick".into()
+                    };
+                    this.settle_now(cx);
+                },
+            ))
             .child(div().w_2())
             .child(self.tool_button("btn-zin", "+", ButtonStyle::Default, cx, |this, cx| {
                 this.zoom_at(1.25, None, cx);
