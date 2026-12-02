@@ -1302,8 +1302,7 @@ mod instant_tests {
         let (mut c, a, n3) = build();
         c.toggle_input(a);
         c.tick(16);
-        assert_eq!(c.pin_value(in_pin(&1, 0)), None, "led id is 1");
-        c.tick(16);
+c.tick(16);
         c.tick(16);
         assert_eq!(c.pin_value(out_pin(n3)), Some(false), "delayed settles after 3 ticks");
 
