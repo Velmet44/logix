@@ -248,7 +248,7 @@ struct MenuItem {
     label: String,
     hint: Option<String>,
     enabled: bool,
-    action: MenuAction,
+    action: Option<MenuAction>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -1341,6 +1341,7 @@ impl LogixApp {
 
     fn canvas_mouse_down(&mut self, ev: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
         self.open_menu = None;
+        self.context_menu = None;
         self.search_focus = None;
         if self.is_home() {
             cx.notify();
@@ -1728,6 +1729,7 @@ impl LogixApp {
             return;
         };
         self.search_focus = None;
+        self.context_menu = None;
         self.pending_end = c;
         let Some(p) = self.pending_from else {
             self.pending_from = Some(pref);
@@ -2735,7 +2737,18 @@ impl LogixApp {
             .border_color(col(BORDER))
             .shadow_xl();
         for (ix, item) in items.into_iter().enumerate() {
-            let action = item.action;
+            if item.action.is_none() {
+                // Separator row.
+                menu = menu.child(
+                    div()
+                        .mx_2()
+                        .my(px(3.))
+                        .h(px(1.))
+                        .bg(alpha(col(BORDER), 0.7)),
+                );
+                continue;
+            }
+            let action = item.action.unwrap();
             let enabled = item.enabled;
             menu = menu.child(
                 div()
@@ -2784,33 +2797,45 @@ impl LogixApp {
             label: label.into(),
             hint: if hint.is_empty() { None } else { Some(hint.into()) },
             enabled,
-            action,
+            action: Some(action),
+        };
+        let sep = || MenuItem {
+            label: String::new(),
+            hint: None,
+            enabled: false,
+            action: None,
         };
         match id {
             MenuId::File => {
                 items.push(it("New Project…", "", true, MenuAction::NewProject));
                 items.push(it("New Circuit", "", true, MenuAction::NewCircuit));
                 items.push(it("New IC", "", true, MenuAction::NewIc));
+                items.push(sep());
                 items.push(it("Open File…", "Ctrl+O", true, MenuAction::OpenFile));
                 items.push(it("Open Project…", "", true, MenuAction::OpenProject));
                 for (i, path) in recent.iter().take(5).enumerate() {
                     let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?").to_string();
                     items.push(it(&format!("  {name}"), "", true, MenuAction::OpenRecent(i)));
                 }
+                items.push(sep());
                 items.push(it("Save", "Ctrl+S", no_home, MenuAction::Save));
                 items.push(it("Save As…", "", no_home, MenuAction::SaveAs));
                 items.push(it("Save All", "", dirty_tabs, MenuAction::SaveAll));
+                items.push(sep());
                 items.push(it("Import Project (.lpr)…", "", true, MenuAction::ImportLpr));
                 items.push(it("Export Project as .lpr…", "", has_project, MenuAction::ExportLpr));
+                items.push(sep());
                 items.push(it("Close Tab", "Ctrl+W", self.active != 0, MenuAction::CloseTab));
                 items.push(it("Close Project", "", has_project, MenuAction::CloseProject));
             }
             MenuId::Edit => {
                 items.push(it("Delete", "Del", no_home, MenuAction::Delete));
                 items.push(it("Duplicate", "D", no_home, MenuAction::Duplicate));
+                items.push(sep());
                 items.push(it("Copy", "Ctrl+C", no_home, MenuAction::Copy));
                 items.push(it("Cut", "Ctrl+X", no_home, MenuAction::Cut));
                 items.push(it("Paste", "Ctrl+V", no_home, MenuAction::Paste));
+                items.push(sep());
                 items.push(it("Select All", "Ctrl+A", no_home, MenuAction::SelectAll));
                 items.push(it("Convert Selection to IC", "C", no_home, MenuAction::Convert));
             }
@@ -2836,7 +2861,7 @@ impl LogixApp {
             MenuId::Simulate => {
                 items.push(it(if self.running { "Pause" } else { "Run" }, "Space", true, MenuAction::ToggleRun));
                 items.push(it("Tick Speed", "T", true, MenuAction::CycleSpeed));
-                items.push(it(if self.instant { "✓ NO LAG mode" } else { "NO LAG mode" }, "", true, MenuAction::ToggleInstant));
+                items.push(it(if self.instant { "✓ No-Lag Mode" } else { "No-Lag Mode" }, "", true, MenuAction::ToggleInstant));
                 items.push(it("Load Demo Circuit", "Ctrl+D", no_home, MenuAction::LoadDemo));
                 items.push(it("Clear Canvas", "", no_home, MenuAction::Clear));
             }
@@ -2954,8 +2979,6 @@ impl LogixApp {
                 };
                 self.settle_now(cx);
             }
-            MenuAction::LoadDemo => self.do_load_demo(cx),
-            MenuAction::Clear => self.do_clear(cx),
             MenuAction::PlaceKind(i) => {
                 if let Some(&k) = ALL_KINDS.get(i) {
                     self.add_component(k, cx);
@@ -3491,12 +3514,14 @@ impl LogixApp {
                     .px_2()
                     .py_1()
                     .rounded_sm()
+                    .border_1()
+                    .border_color(if is_open { col(ACCENT) } else { col(BORDER) })
+                    .bg(if is_open { alpha(col(ACCENT), 0.08) } else { alpha(col(0xffffff), 0.02) })
                     .cursor_pointer()
-                    .bg(if is_open { alpha(col(ACCENT), 0.12) } else { alpha(col(0xffffff), 0.03) })
-                    .hover(|s| s.bg(alpha(col(0xffffff), 0.08)))
+                    .hover(|s| s.bg(alpha(col(ACCENT), 0.1)))
                     .child(
                         div()
-                            .child(if is_open { format!("{name}  ●") } else { name })
+                            .child(if is_open { format!("{name}  ● open") } else { name })
                             .text_size(px(12.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(col(TEXT)),
@@ -3635,7 +3660,8 @@ impl LogixApp {
             .into_any_element()
     }
 
-    fn render_confirm(&self, state: &ConfirmState, _cx: &mut Context<Self>) -> Div {
+    fn render_confirm(&self, state: &ConfirmState, cx: &mut Context<Self>) -> Div {
+        let destructive = state.destructive;
         div()
             .absolute()
             .inset_0()
@@ -3671,18 +3697,86 @@ impl LogixApp {
                     )
                     .child(
                         div()
-                            .child(if state.destructive {
-                                "[Enter] Delete · [Esc] Cancel"
-                            } else {
-                                "[Enter] Save & Continue · [D] Don't Save · [Esc] Cancel"
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .when(!destructive, |row| {
+                                row.child(
+                                    div()
+                                        .id("confirm-save")
+                                        .px_3()
+                                        .py(px(4.))
+                                        .rounded_sm()
+                                        .text_size(px(12.))
+                                        .cursor_pointer()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(col(BG))
+                                        .bg(col(HIGH))
+                                        .hover(|st| st.bg(alpha(col(HIGH), 0.85)))
+                                        .on_click(cx.listener(|this, _, _, cx| this.apply_confirm(true, cx)))
+                                        .child("SAVE & CONTINUE"),
+                                )
                             })
-                            .text_size(px(10.))
-                            .text_color(alpha(col(DIM), 0.6)),
+                            .when(!destructive, |row| {
+                                row.child(
+                                    div()
+                                        .id("confirm-discard")
+                                        .px_3()
+                                        .py(px(4.))
+                                        .rounded_sm()
+                                        .text_size(px(12.))
+                                        .cursor_pointer()
+                                        .text_color(col(TEXT))
+                                        .bg(alpha(col(0xffffff), 0.07))
+                                        .hover(|st| st.bg(alpha(col(0xffffff), 0.14)))
+                                        .on_click(cx.listener(|this, _, _, cx| this.apply_confirm(false, cx)))
+                                        .child("DON'T SAVE"),
+                                )
+                            })
+                            .when(destructive, |row| {
+                                row.child(
+                                    div()
+                                        .id("confirm-delete")
+                                        .px_3()
+                                        .py(px(4.))
+                                        .rounded_sm()
+                                        .text_size(px(12.))
+                                        .cursor_pointer()
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(col(BG))
+                                        .bg(col(DANGER))
+                                        .hover(|st| st.bg(alpha(col(DANGER), 0.85)))
+                                        .on_click(cx.listener(|this, _, _, cx| this.apply_confirm(true, cx)))
+                                        .child("DELETE"),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id("confirm-cancel")
+                                    .px_3()
+                                    .py(px(4.))
+                                    .rounded_sm()
+                                    .text_size(px(12.))
+                                    .cursor_pointer()
+                                    .text_color(col(TEXT))
+                                    .bg(alpha(col(DANGER), 0.18))
+                                    .hover(|st| st.bg(alpha(col(DANGER), 0.3)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.apply_confirm(false, cx)))
+                                    .child("CANCEL"),
+                            )
+                            .when(destructive, |row| {
+                                row.child(
+                                    div()
+                                        .child("Deleting cannot be undone")
+                                        .text_size(px(10.))
+                                        .text_color(alpha(col(DIM), 0.6)),
+                                )
+                            }),
                     ),
             )
     }
 
-    fn render_prompt(&self, prompt: &TextPrompt, _cx: &mut Context<Self>) -> Div {
+    fn render_prompt(&self, prompt: &TextPrompt, cx: &mut Context<Self>) -> Div {
         div()
             .absolute()
             .inset_0()
@@ -3734,9 +3828,38 @@ impl LogixApp {
                     )
                     .child(
                         div()
-                            .child("[Enter] OK · [Esc] Cancel")
-                            .text_size(px(10.))
-                            .text_color(alpha(col(DIM), 0.6)),
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("prompt-cancel")
+                                    .px_3()
+                                    .py(px(4.))
+                                    .rounded_sm()
+                                    .text_size(px(12.))
+                                    .cursor_pointer()
+                                    .text_color(col(TEXT))
+                                    .bg(alpha(col(DANGER), 0.18))
+                                    .hover(|st| st.bg(alpha(col(DANGER), 0.3)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.apply_prompt(false, cx)))
+                                    .child("CANCEL"),
+                            )
+                            .child(
+                                div()
+                                    .id("prompt-ok")
+                                    .px_3()
+                                    .py(px(4.))
+                                    .rounded_sm()
+                                    .text_size(px(12.))
+                                    .cursor_pointer()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(col(BG))
+                                    .bg(col(HIGH))
+                                    .hover(|st| st.bg(alpha(col(HIGH), 0.85)))
+                                    .on_click(cx.listener(|this, _, _, cx| this.apply_prompt(true, cx)))
+                                    .child("OK"),
+                            ),
                     ),
             )
     }
@@ -4259,18 +4382,23 @@ impl LogixApp {
                 let open = !self.collapsed_dirs.contains(&rel);
                 format!("{} {}", if open { "▾" } else { "▸" }, name)
             } else {
-                let tag = match row.kind {
-                    Some(DocKind::Circuit) => "[c] ",
-                    Some(DocKind::Ic) => "[i] ",
-                    _ => "",
-                };
-                format!("{tag}{name}{}", if dirty_open { " ●" } else { "" })
+                format!("{name}{}", if dirty_open { " ●" } else { "" })
+            };
+            let dot = if row.is_dir {
+                None
+            } else {
+                Some(match row.kind {
+                    Some(DocKind::Circuit) => col(ACCENT),
+                    Some(DocKind::Ic) => col(0xd29922),
+                    _ => col(DIM),
+                })
             };
             panel = panel.child(
                 div()
                     .id(("exp-row", i))
                     .flex()
                     .items_center()
+                    .gap_1()
                     .pl(px(4. + row.depth as f32 * 12.))
                     .pr(px(2.))
                     .py(px(2.))
@@ -4278,6 +4406,11 @@ impl LogixApp {
                     .cursor_pointer()
                     .bg(if is_sel { alpha(col(ACCENT), 0.14) } else { alpha(col(0xffffff), 0.) })
                     .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
+                    .when_some(dot, |row, c| {
+                        row.child(
+                            div().size(px(7.)).rounded_full().bg(c).flex_shrink_0(),
+                        )
+                    })
                     .child(
                         div()
                             .child(label)
@@ -4293,7 +4426,23 @@ impl LogixApp {
                             } else {
                                 this.collapsed_dirs.insert(rel.clone());
                             }
-                        } else if let Some(proj) = this.project.clone() {
+                            cx.notify();
+                            return;
+                        }
+                        let openable = matches!(
+                            row.kind,
+                            Some(crate::project::DocKind::Circuit) | Some(crate::project::DocKind::Ic)
+                        );
+                        if !openable {
+                            this.status = if rel.file_name().and_then(|s| s.to_str()) == Some(project::PROJECT_MANIFEST) {
+                                "Project manifest — circuits and ICs live alongside it".into()
+                            } else {
+                                format!("{} doesn't open in Logix (only .lcr and .lic do)", rel.to_string_lossy()).into()
+                            };
+                            cx.notify();
+                            return;
+                        }
+                        if let Some(proj) = this.project.clone() {
                             this.open_path(proj.root.join(&rel), cx);
                             return;
                         }
@@ -4311,6 +4460,9 @@ impl LogixApp {
         };
         div()
             .id(id)
+            .flex()
+            .items_center()
+            .gap_1()
             .px_2()
             .py(px(3.))
             .rounded_sm()
@@ -4325,6 +4477,7 @@ impl LogixApp {
             }))
             .child(
                 div()
+                    .flex_1()
                     .child(if value.is_empty() {
                         placeholder.to_string()
                     } else {
@@ -4333,6 +4486,29 @@ impl LogixApp {
                     .text_size(px(11.))
                     .text_color(col(if value.is_empty() { DIM } else { TEXT })),
             )
+            .when(!value.is_empty(), |row| {
+                let clear_ix: u32 = match field {
+                    SearchField::Components => 0,
+                    SearchField::Ics => 1,
+                };
+                row.child(
+                    div()
+                        .id(("search-x", clear_ix))
+                        .child("×")
+                        .text_size(px(13.))
+                        .text_color(alpha(col(DIM), 0.9))
+                        .cursor_pointer()
+                        .hover(|s| s.text_color(col(TEXT)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            match field {
+                                SearchField::Components => this.comp_search.clear(),
+                                SearchField::Ics => this.ic_search.clear(),
+                            }
+                            cx.notify();
+                            cx.stop_propagation();
+                        })),
+                )
+            })
     }
 
     fn render_parts(&mut self, cx: &mut Context<Self>) -> AnyElement {

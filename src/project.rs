@@ -178,6 +178,17 @@ pub enum DocKind {
 }
 
 pub fn doc_kind_for(path: &Path) -> Option<DocKind> {
+    // The project manifest is metadata, not a document — never offer it as
+    // an openable circuit (it has no `components`, so the loader rejects it
+    // with a confusing error).
+    if path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .map(|s| s.eq_ignore_ascii_case(PROJECT_MANIFEST))
+        .unwrap_or(false)
+    {
+        return Some(DocKind::Other);
+    }
     match path.extension().and_then(|e| e.to_str()).map(|e| e.to_lowercase()).as_deref() {
         Some(CIRCUIT_EXT) | Some("json") => Some(DocKind::Circuit),
         Some(IC_EXT) => Some(DocKind::Ic),
