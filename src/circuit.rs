@@ -204,6 +204,10 @@ pub struct Component {
     /// For Kind::Ic: the compiled definition (serialized with the circuit).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ic: Option<Box<IcDef>>,
+    /// For Kind::Ic: library reference used for live updates. `None` means
+    /// the embedded `ic` is the only definition (legacy / scratch chips).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ic_source: Option<IcSource>,
     /// For Kind::Ic: the live working copy of the inner circuit.
     #[serde(skip)]
     pub inner: Circuit,
@@ -315,6 +319,22 @@ impl Component {
             None => self.kind.name().to_string(),
         }
     }
+
+    /// Swap the embedded definition (e.g. when its library entry was saved).
+    /// Outer wires are preserved by the caller; pin vectors are rebuilt.
+    pub fn replace_ic_def(&mut self, def: IcDef) {
+        if self.kind != Kind::Ic {
+            return;
+        }
+        let mut inner = def.inner.as_ref().clone();
+        inner.rebuild_sim_state();
+        self.inputs = vec![false; def.num_inputs()];
+        self.outs = vec![false; def.num_outputs()];
+        self.out = false;
+        self.acc_ms = 0;
+        self.inner = inner;
+        self.ic = Some(Box::new(def));
+    }
 }
 
 fn default_period() -> u64 {
@@ -336,11 +356,36 @@ pub struct Circuit {
     pub tick: u64,
 }
 
+/// Where a placed IC instance resolves its definition from.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IcScope {
+    /// An IC inside the open project (`*.lic` under the project folder).
+    Project,
+    /// A globally installed IC (`%USERPROFILE%\.logix\ics\`).
+    Global,
+    /// A built-in IC (MUX family); matched by name.
+    Builtin,
+}
+
+/// Reference from a placed instance to its library definition. The full
+/// definition stays embedded on the component as a fallback so files shared
+/// without their library still open.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IcSource {
+    pub scope: IcScope,
+    pub id: String,
+}
+
 /// A compiled integrated circuit: the sub-circuit becomes a black box whose
 /// only visible interface are its INPUT/BUTTON components (as input pins) and
 /// LED components (as output pins).
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct IcDef {
+    /// Stable identity used for library references and live updates.
+    /// Legacy files predate this and deserialize it as empty (name matching
+    /// is used as a fallback for those).
+    #[serde(default)]
+    pub id: String,
     pub name: String,
     pub description: String,
     /// Components inside `inner` that act as input pins, in pin order.
@@ -424,6 +469,7 @@ pub fn compile_ic(mut inner: Circuit, name: String, description: String) -> Resu
     }
 
     Ok(IcDef {
+        id: uuid::Uuid::new_v4().to_string(),
         name,
         description,
         input_ids,
@@ -438,7 +484,9 @@ pub fn compile_ic(mut inner: Circuit, name: String, description: String) -> Resu
 pub fn builtin_ics() -> Vec<IcDef> {
     let mut out = Vec::new();
     for data_count in [2usize, 4, 8] {
-        if let Ok(def) = build_mux(data_count) {
+        if let Ok(mut def) = build_mux(data_count) {
+            // Deterministic identity so references survive restarts.
+            def.id = def.name.clone();
             out.push(def);
         }
     }
@@ -582,6 +630,7 @@ impl Circuit {
             inputs: vec![false; kind.inputs()],
             out: false,
             ic: None,
+            ic_source: None,
             inner: Circuit::empty(),
             outs: Vec::new(),
             mx_w: 8,
@@ -595,6 +644,12 @@ impl Circuit {
 
     /// Place an instance of a compiled IC.
     pub fn add_ic(&mut self, def: IcDef, x: f32, y: f32) -> CompId {
+        self.add_ic_ref(def, None, x, y)
+    }
+
+    /// Place an instance of a compiled IC, optionally linked to a library
+    /// entry so it refreshes when that entry is saved.
+    pub fn add_ic_ref(&mut self, def: IcDef, source: Option<IcSource>, x: f32, y: f32) -> CompId {
         let id = self.next_id;
         self.next_id += 1;
         let n_in = def.num_inputs();
@@ -618,6 +673,7 @@ impl Circuit {
             inputs: vec![false; n_in],
             out: false,
             ic: Some(Box::new(def)),
+            ic_source: source,
             inner,
             outs: vec![false; n_out],
             mx_w: 8,
@@ -873,6 +929,13 @@ impl Circuit {
 
     /// Rebuild transient simulation state after loading from disk.
     pub fn rebuild_sim_state(&mut self) {
+        self.rebuild_sim_state_capped(u32::MAX);
+    }
+
+    /// Depth-capped rebuild: guards against pathological nesting (e.g. a
+    /// hand-made file with deep IC-in-IC chains). Levels past `depth` keep
+    /// the template clone, which the simulator reads defensively.
+    pub fn rebuild_sim_state_capped(&mut self, depth: u32) {
         for c in self.components.values_mut() {
             c.acc_ms = 0;
             if let Some(def) = &c.ic {
@@ -880,7 +943,9 @@ impl Circuit {
                 c.outs = vec![false; def.num_outputs()];
                 c.out = false;
                 c.inner = def.inner.as_ref().clone();
-                c.inner.rebuild_sim_state();
+                if depth > 0 {
+                    c.inner.rebuild_sim_state_capped(depth - 1);
+                }
                 for &cid in &def.input_ids {
                     if let Some(bc) = c.inner.components.get_mut(&cid) {
                         bc.state = false;
@@ -908,6 +973,88 @@ impl Circuit {
         for _ in 0..n {
             self.tick(0);
         }
+    }
+
+    /// UUIDs of every IC definition reachable from this circuit, including
+    /// nested ones (depth-bounded). Used to refuse self-containing ICs.
+    pub fn transitive_ic_ids(&self) -> std::collections::HashSet<String> {
+        fn walk(c: &Circuit, out: &mut std::collections::HashSet<String>, depth: u32) {
+            if depth > 32 {
+                return;
+            }
+            for comp in c.components.values() {
+                if let Some(def) = comp.ic.as_ref() {
+                    if out.insert(def.id.clone()) {
+                        walk(&def.inner, out, depth + 1);
+                    }
+                }
+            }
+        }
+        let mut out = std::collections::HashSet::new();
+        walk(self, &mut out, 0);
+        out
+    }
+
+    /// Copy a set of components (plus internal wires) into a payload that can
+    /// be pasted into this or another circuit, possibly in another file.
+    pub fn copy_selection(&self, ids: &std::collections::HashSet<CompId>) -> ClipboardPayload {
+        let components: Vec<Component> = self
+            .components
+            .values()
+            .filter(|c| ids.contains(&c.id))
+            .cloned()
+            .collect();
+        let wires: Vec<Wire> = self
+            .wires
+            .iter()
+            .filter(|w| ids.contains(&w.from.comp) && ids.contains(&w.to.comp))
+            .cloned()
+            .collect();
+        ClipboardPayload { components, wires }
+    }
+
+    /// Paste a payload with fresh ids, offset by (`dx`, `dy`). Returns the
+    /// new component ids. IC instances carry their embedded definitions (and
+    /// library references) across files; the target file re-resolves them.
+    pub fn paste_payload(&mut self, payload: &ClipboardPayload, dx: f32, dy: f32) -> Vec<CompId> {
+        use std::collections::HashMap;
+        let mut remap: HashMap<CompId, CompId> = HashMap::new();
+        for comp in &payload.components {
+            remap.insert(comp.id, self.next_id);
+            self.next_id = self.next_id.wrapping_add(1);
+        }
+        let mut new_ids = Vec::with_capacity(payload.components.len());
+        for comp in &payload.components {
+            let mut cloned = comp.clone();
+            cloned.id = remap[&comp.id];
+            cloned.x += dx;
+            cloned.y += dy;
+            cloned.acc_ms = 0;
+            cloned.inputs = vec![false; cloned.num_inputs()];
+            if cloned.ic.is_some() {
+                cloned.outs = vec![false; cloned.num_outputs()];
+                cloned.out = false;
+                cloned.inner.rebuild_sim_state();
+            } else {
+                cloned.outs.clear();
+                cloned.out = if cloned.kind.is_stateful() {
+                    cloned.state
+                } else {
+                    false
+                };
+            }
+            new_ids.push(cloned.id);
+            self.components.insert(cloned.id, cloned);
+        }
+        for wire in &payload.wires {
+            if let (Some(&from), Some(&to)) = (remap.get(&wire.from.comp), remap.get(&wire.to.comp)) {
+                self.wires.push(Wire {
+                    from: PinRef { comp: from, side: wire.from.side, ix: wire.from.ix },
+                    to: PinRef { comp: to, side: wire.to.side, ix: wire.to.ix },
+                });
+            }
+        }
+        new_ids
     }
 
     /// A small demo: half adder, a blinking loop and a NAND SR-latch memory.
@@ -953,6 +1100,13 @@ impl Circuit {
         c.settle(3);
         c
     }
+}
+
+/// A copy/paste payload: components plus the wires internal to the selection.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct ClipboardPayload {
+    pub components: Vec<Component>,
+    pub wires: Vec<Wire>,
 }
 
 #[cfg(test)]

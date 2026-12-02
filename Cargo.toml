@@ -7,6 +7,9 @@ edition = "2024"
 gpui = "0.2.2"
 serde = "1"
 serde_json = "1"
+uuid = { version = "1", features = ["v4"] }
+zip = "2"
+notify = "8"
 
 [patch.crates-io]
 xattr = { path = "vendor/patches/xattr-0.2.3" }

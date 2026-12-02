@@ -31,21 +31,23 @@ compile your circuits into reusable ICs, and drive LED matrices and
 
 | Action                        | Input                                        |
 | ----------------------------- | -------------------------------------------- |
-| Place component               | click an entry in the left palette           |
-| Move component                | drag it                                      |
+| Place component               | click an entry in PARTS (search + filters)   |
+| Move component(s)             | drag any selected component                  |
+| Select                        | left-click · marquee-drag empty space        |
+| Add to selection              | `ctrl`-click                                 |
+| Select all / copy / cut / paste | `ctrl-a` / `ctrl-c` / `ctrl-x` / `ctrl-v`  |
 | Toggle INPUT (0 ⇄ 1)          | quick click                                  |
 | Hold BUTTON                   | press and hold                               |
-| Cycle clock presets           | quick click the clock                        |
-| Custom clock speed            | right-click clock → `0.1ms`, `10hz`, `2khz`… |
-| Resize LED matrix             | right-click matrix → `32x32`, `8x8`…         |
+| Clock speed / matrix size     | right-click → menu (presets + custom `…`)    |
 | Wire pins                     | drag pin → pin (or click pin, then pin)      |
-| Cut a wire                    | right-click the wire                         |
-| Delete a component            | right-click body, or select + `delete`       |
+| Delete                        | select + `delete`, or right-click → Delete   |
 | Duplicate selection           | `d`                                          |
-| Pan / zoom                    | drag empty space / wheel + `+ − 1:1 FIT`     |
+| Convert selection to IC       | `c` or toolbar button (needs INPUT/LED edge) |
+| Pan / zoom                    | right-drag / wheel + `+ − 1:1 FIT`           |
+| Context menu                  | right-click (component / wire / canvas)      |
 | Run / pause                   | `space`                                      |
-| Save / load                   | `ctrl-s` / `ctrl-o`                          |
-| Cancel wiring / menus         | `esc`                                        |
+| Save / open                   | `ctrl-s` / `ctrl-o` (tabs, `●` = unsaved)    |
+| Cancel wiring / menus / select| `esc`                                       |
 
 ## Demo pack
 
@@ -107,10 +109,28 @@ src/main.rs     app entry, window creation, key bindings
 src/circuit.rs  data model, geometry, simulation engine, IC compiler, JSON
 src/theme.rs    colours
 src/ui.rs       toolbar, palette, canvas rendering, wiring, menus, dialogs
+src/project.rs  projects, .lcr/.lic/.lpr formats, IC library, file watcher
 vendor/patches/ vendored gpui (embedded-shader patch) + xattr fix
-demos/          demo circuits (bundled next to the exe by the build scripts)
+demos/          demo circuits (bundled next to the exe by build scripts)
 docs/           user guide + Windows release notes
 ```
+
+## Workspace & file formats
+
+Logix is a document workspace. A **project** is any folder containing
+`project.json` — there is no fixed internal layout, circuits and ICs can
+live in any subfolders. Projects live by default in
+`%USERPROFILE%\.logix\Projects`, each with its own recursive file tree.
+
+| Ext | Name | Content |
+|---|---|---|
+| `.lcr` | Logix circuit | versioned circuit document (openable, editable) |
+| `.lic` | Logix IC | versioned IC document (openable, editable, nestable) |
+| `.lpr` | Logix project | zip of a whole project folder (export / import) |
+
+ICs are referenced by stable UUID and refresh live when their `.lic` is
+saved; files shared without their library fall back to an embedded
+snapshot. Legacy bare-JSON circuits and old `ics/*.json` files still open.
 
 ## Simulation model
 

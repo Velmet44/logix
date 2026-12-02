@@ -1,33 +1,353 @@
 // logix — main UI: toolbar, palette, interactive canvas, wiring, simulation HUD
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, Context, Div, FocusHandle,
-    FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, Context, Div, ElementId,
+    FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, Stateful,
     Window,
 };
 use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::PathBuf;
 use std::rc::Rc;
 
 use crate::circuit::*;
 use crate::circuit::{compile_ic, ic_size, ic_pin_pos};
+use crate::project::{self, DocKind, IcEntry, Library, Project, Session};
+use crate::{
+    CancelPending, ClearCircuit, ConvertSelection, CopySelection, CutSelection, CycleSpeed,
+    DeleteSelection, DuplicateSelection, LoadCircuit, LoadDemo, PasteSelection, SaveCircuit,
+    SelectAll, ToggleRun,
+};
 use crate::theme::*;
-use crate::{CancelPending, ClearCircuit, DuplicateSelection, LoadCircuit, LoadDemo, SaveCircuit, ToggleRun, DeleteSelection, CycleSpeed};
 
-const PALETTE_W: f32 = 148.;
+
+const RAIL_W: f32 = 208.;
 const TOOLBAR_H: f32 = 46.;
 const STATUS_H: f32 = 26.;
 
+/// What a document tab holds.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DocFormat {
+    /// Pinned start page (no circuit).
+    Home,
+    /// A `.lcr` circuit (or legacy/unsaved scratch circuit).
+    Circuit,
+    /// An editable `.lic` IC (canvas edits `def.inner`).
+    Ic,
+}
+
+/// One open document. The app's working fields (`circuit`, `selected`,
+/// `pan`, `zoom`, …) always mirror the active tab; switching tabs swaps
+/// them out/in.
+#[derive(Clone, Debug)]
+pub struct DocTab {
+    pub title: String,
+    pub path: Option<PathBuf>,
+    pub format: DocFormat,
+    /// Envelope uuid (new id for scratch docs).
+    pub doc_id: String,
+    pub dirty: bool,
+    pub circuit: Circuit,
+    /// Live definition for `.lic` tabs (mirrors `circuit` as its inner).
+    pub ic: Option<IcDef>,
+    pub ic_desc: String,
+    pub selection: HashSet<CompId>,
+    pub pan: Point<Pixels>,
+    pub zoom: f32,
+}
+
+impl DocTab {
+    pub fn home() -> Self {
+        DocTab {
+            title: "Home".into(),
+            path: None,
+            format: DocFormat::Home,
+            doc_id: String::new(),
+            dirty: false,
+            circuit: Circuit::empty(),
+            ic: None,
+            ic_desc: String::new(),
+            selection: HashSet::new(),
+            pan: point(px(0.), px(0.)),
+            zoom: 1.,
+        }
+    }
+
+    pub fn scratch(name: &str, circuit: Circuit) -> Self {
+        DocTab {
+            title: name.into(),
+            path: None,
+            format: DocFormat::Circuit,
+            doc_id: uuid::Uuid::new_v4().to_string(),
+            dirty: !circuit.components.is_empty(),
+            circuit,
+            ic: None,
+            ic_desc: String::new(),
+            selection: HashSet::new(),
+            pan: point(px(0.), px(0.)),
+            zoom: 1.,
+        }
+    }
+}
+
+/// Top menu bar entries.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MenuId {
+    File,
+    Edit,
+    View,
+    Place,
+    Project,
+    Simulate,
+    Help,
+}
+
+/// A pending unsaved-changes question.
+#[derive(Clone, Debug)]
+pub struct ConfirmState {
+    pub title: String,
+    pub message: String,
+    pub action: ConfirmAction,
+    /// Destructive confirms (delete) get Delete/Cancel buttons instead of
+    /// the save-flow buttons.
+    pub destructive: bool,
+}
+
+/// What to do after the user answers the confirm dialog.
+#[derive(Clone, Debug)]
+pub enum ConfirmAction {
+    CloseTab(usize),
+    CloseProject,
+    OpenProject(PathBuf),
+    DeletePaths(Vec<PathBuf>),
+}
+
+/// A single-line text prompt (new project / new document names).
+#[derive(Clone, Debug)]
+pub struct TextPrompt {
+    pub title: String,
+    pub label: String,
+    pub value: String,
+    pub action: PromptAction,
+}
+
+/// Left-rail tabs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RailTab {
+    Explorer,
+    Components,
+    Ics,
+}
+
+/// Component palette filters.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompFilter {
+    All,
+    Inputs,
+    Outputs,
+    Logic,
+}
+
+impl CompFilter {
+    fn matches(self, kind: crate::circuit::Kind) -> bool {
+        use crate::circuit::Kind;
+        match self {
+            CompFilter::All => true,
+            CompFilter::Inputs => matches!(kind, Kind::Input | Kind::Button | Kind::Clock),
+            CompFilter::Outputs => matches!(kind, Kind::Led | Kind::Seg | Kind::Matrix),
+            CompFilter::Logic => kind.is_gate(),
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            CompFilter::All => "All",
+            CompFilter::Inputs => "Inputs",
+            CompFilter::Outputs => "Outputs",
+            CompFilter::Logic => "Logic",
+        }
+    }
+}
+
+/// Palette kinds matching a search query + filter chip. Pure (tested).
+pub fn filter_kinds(query: &str, filter: CompFilter) -> Vec<crate::circuit::Kind> {
+    let q = query.trim().to_lowercase();
+    ALL_KINDS
+        .iter()
+        .copied()
+        .filter(|k| {
+            filter.matches(*k) && (q.is_empty() || k.name().to_lowercase().contains(&q))
+        })
+        .collect()
+}
+
+/// One visible explorer row: relative path, indent depth, dir/file, kind.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExplorerRow {
+    pub rel: PathBuf,
+    pub depth: usize,
+    pub is_dir: bool,
+    pub kind: Option<project::DocKind>,
+}
+
+/// Flatten a project tree into indented rows (path-sorted), hiding the
+/// contents of collapsed folders. Pure (tested).
+pub fn explorer_rows(
+    tree: &project::ProjectTree,
+    collapsed: &HashSet<PathBuf>,
+) -> Vec<ExplorerRow> {
+    let mut entries: Vec<_> = tree.entries.iter().collect();
+    entries.sort_by(|a, b| {
+        a.rel
+            .to_string_lossy()
+            .to_lowercase()
+            .cmp(&b.rel.to_string_lossy().to_lowercase())
+    });
+    let mut rows = Vec::new();
+    for e in entries {
+        let mut hidden = false;
+        let mut anc = e.rel.parent();
+        while let Some(a) = anc {
+            if !a.as_os_str().is_empty() && collapsed.contains(a) {
+                hidden = true;
+                break;
+            }
+            anc = a.parent();
+        }
+        if hidden {
+            continue;
+        }
+        rows.push(ExplorerRow {
+            rel: e.rel.clone(),
+            depth: e.rel.components().count().saturating_sub(1),
+            is_dir: e.is_dir,
+            kind: e.kind,
+        });
+    }
+    rows
+}
+
+/// Which search box owns the keyboard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SearchField {
+    Components,
+    Ics,
+}
+
+/// What confirming a text prompt does.
+#[derive(Clone, Debug)]
+pub enum PromptAction {
+    NewProject,
+    NewCircuitIn(PathBuf),
+    NewIcIn(PathBuf),
+    NewFolderIn(PathBuf),
+    RenameFile { from: PathBuf },
+}
+
+struct MenuItem {
+    label: String,
+    hint: Option<String>,
+    enabled: bool,
+    action: MenuAction,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MenuAction {
+    NewProject,
+    NewCircuit,
+    NewIc,
+    OpenFile,
+    OpenProject,
+    OpenRecent(usize),
+    Save,
+    SaveAs,
+    SaveAll,
+    ImportLpr,
+    ExportLpr,
+    CloseTab,
+    CloseProject,
+    Delete,
+    Duplicate,
+    Copy,
+    Cut,
+    Paste,
+    SelectAll,
+    Convert,
+    ZoomIn,
+    ZoomOut,
+    Zoom11,
+    Fit,
+    ToggleGrid,
+    ToggleRun,
+    CycleSpeed,
+    ToggleInstant,
+    LoadDemo,
+    Clear,
+    PlaceKind(usize),
+    RefreshLibraries,
+    About,
+    Shortcuts,
+}
+
 pub struct LogixApp {
     circuit: Circuit,
+    /// Open documents; `tabs[0]` is always the pinned Home tab.
+    tabs: Vec<DocTab>,
+    active: usize,
+    /// Open project, if any. `None` = scratch mode.
+    project: Option<Project>,
+    /// Combined IC list for the palette (builtins + global + project).
+    /// Resolution (with live-update links) goes through `ic_lib`.
+    ic_lib: Library,
+    /// File watcher for the open project (explorer auto-refresh).
+    watcher: Option<project::FsWatcher>,
+    /// Left rail state.
+    rail: RailTab,
+    rail_collapsed: bool,
+    comp_search: String,
+    comp_filter: CompFilter,
+    ic_search: String,
+    search_focus: Option<SearchField>,
+    collapsed_dirs: HashSet<PathBuf>,
+    explorer_selected: Option<PathBuf>,
+    /// Cached explorer snapshot (invalidated by watcher events).
+    tree_cache: Option<project::ProjectTree>,
+    tree_cache_root: Option<PathBuf>,
+    /// Last-saved bytes per open file (external-change detection).
+    saved_json: std::collections::HashMap<PathBuf, String>,
+    /// Tabs whose file changed on disk while dirty.
+    conflict_tabs: HashSet<usize>,
+    /// Cached Start-page lists (refreshed lazily).
+    home_cache_projects: Vec<Project>,
+    home_cache_recent: Vec<PathBuf>,
+    home_cache_at: std::time::Instant,
+    home_cache_init: bool,
+    /// Open top-menu dropdown, if any.
+    open_menu: Option<MenuId>,
+    /// Unsaved-changes confirmation in flight, if any.
+    confirm: Option<ConfirmState>,
+    /// Text prompt (new project / document names), if any.
+    prompt: Option<TextPrompt>,
+    /// Show the background grid.
+    show_grid: bool,
     focus_handle: FocusHandle,
     /// Bounds of the canvas element in window coordinates (captured during prepaint).
     canvas_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
-    selected: Option<CompId>,
+    selected: HashSet<CompId>,
+    /// Marquee selection in progress (canvas coords), if any.
+    marquee: Option<(Point<Pixels>, Point<Pixels>)>,
+    /// Copy/paste buffer (works across tabs and files).
+    clipboard: Option<crate::circuit::ClipboardPayload>,
+    paste_count: u32,
+    /// Right-click context menu, if any.
+    context_menu: Option<ContextMenu>,
     pending_from: Option<PinRef>,
     pending_end: Point<Pixels>,
     dragging: Option<DragState>,
     /// Window position where the pan gesture started.
     panning_from: Option<Point<Pixels>>,
+    /// Window position of the right-button press (click vs pan detection).
+    right_down_at: Option<Point<Pixels>>,
     /// Pan offset when the pan gesture started (screen pixels).
     panning_start_pan: Point<Pixels>,
     pan: Point<Pixels>,
@@ -58,10 +378,15 @@ fn autosave_path() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(".logix-autosave.json"))
 }
 
+#[derive(Clone, Debug)]
 pub struct IcDialog {
     pub name: String,
     pub desc: String,
     pub field: usize,
+    /// Save destination: `None` = global library, `Some(root)` = that project.
+    pub dest_project: Option<PathBuf>,
+    /// Projects to choose from (name, root); the open project first.
+    pub dest_options: Vec<(String, PathBuf)>,
 }
 
 pub struct ClockMenu {
@@ -78,10 +403,27 @@ pub struct MatrixMenu {
 }
 
 struct DragState {
-    id: CompId,
-    grab: Point<Pixels>,
+    /// All components moving with this drag (grabbed one included).
+    ids: Vec<CompId>,
     /// Pointer position at press (canvas coords) — used for click detection.
     down: Point<Pixels>,
+    /// Canvas-space top-left of each dragged component at press time.
+    origins: std::collections::HashMap<CompId, Point<Pixels>>,
+}
+
+/// Normalize two canvas corners into (min_x, min_y, max_x, max_y).
+pub fn normalize_rect(a: Point<Pixels>, b: Point<Pixels>) -> (f32, f32, f32, f32) {
+    (
+        f32::from(a.x).min(f32::from(b.x)),
+        f32::from(a.y).min(f32::from(b.y)),
+        f32::from(a.x).max(f32::from(b.x)),
+        f32::from(a.y).max(f32::from(b.y)),
+    )
+}
+
+/// True when two canvas-space rects overlap (edges touching counts).
+pub fn rects_overlap(ax0: f32, ay0: f32, ax1: f32, ay1: f32, bx0: f32, by0: f32, bx1: f32, by1: f32) -> bool {
+    ax0 <= bx1 && ax1 >= bx0 && ay0 <= by1 && ay1 >= by0
 }
 
 #[derive(Clone, Copy)]
@@ -91,87 +433,159 @@ struct WireGeom {
     hi: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 enum ButtonStyle {
     Primary,
     Default,
     Danger,
 }
 
+/// Right-click context menu target.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CtxTarget {
+    Canvas,
+    Component(CompId),
+    Wire(usize),
+}
+
+/// Right-click context menu state (window-space position).
+#[derive(Clone, Copy, Debug)]
+pub struct ContextMenu {
+    pub pos: Point<Pixels>,
+    pub target: CtxTarget,
+}
+
+/// Context-menu row actions.
+pub type CtxAction = fn(&mut LogixApp, &mut Context<LogixApp>);
+
 impl LogixApp {
     pub fn new(demo: bool, open_file: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let canvas_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
 
-        // Startup circuit: an explicit file wins, then --demo, then autosave.
-        let (circuit, status) = if let Some(path) = open_file {
-            match std::fs::read_to_string(&path)
-                .map_err(|e| e.to_string())
-                .and_then(|s| serde_json::from_str::<Circuit>(&s).map_err(|e| e.to_string()))
-            {
-                Ok(mut loaded) => {
-                    loaded.rebuild_sim_state();
-                    loaded.settle(1);
-                    (loaded, format!("Opened {}", path.display()).into())
-                }
-                Err(e) => (Circuit::empty(), format!("Couldn't open file: {e}").into()),
-            }
-        } else if demo {
-            (Circuit::demo(), "Demo circuit loaded (half adder + blinker)".into())
-        } else if let Ok(json) = std::fs::read_to_string(autosave_path()) {
-            match serde_json::from_str::<Circuit>(&json) {
-                Ok(mut c) => {
-                    c.rebuild_sim_state();
-                    c.settle(1);
-                    (c, "Restored your last session — DEMO loads the sample circuit".into())
-                }
-                Err(_) => (Circuit::empty(), "Ready — press DEMO to load a sample circuit".into()),
-            }
-        } else {
-            (Circuit::empty(), "Ready — press DEMO to load a sample circuit".into())
-        };
-
-        let autosave_json = serde_json::to_string(&circuit).unwrap_or_default();
+        let zoom = std::env::var("LOGIX_ZOOM")
+            .ok()
+            .and_then(|z| z.parse::<f32>().ok())
+            .map(|z| z.clamp(0.1, 3.))
+            .unwrap_or(1.);
 
         window.focus(&focus_handle);
 
         let mut app = LogixApp {
-            circuit,
+            circuit: Circuit::empty(),
+            tabs: vec![DocTab::home()],
+            active: 0,
+            project: None,
+            ic_lib: Library::default(),
+            watcher: None,
+            open_menu: None,
+            confirm: None,
+            prompt: None,
+            show_grid: true,
+            rail: RailTab::Explorer,
+            rail_collapsed: false,
+            comp_search: String::new(),
+            comp_filter: CompFilter::All,
+            ic_search: String::new(),
+            search_focus: None,
+            collapsed_dirs: HashSet::new(),
+            explorer_selected: None,
+            tree_cache: None,
+            tree_cache_root: None,
+            saved_json: std::collections::HashMap::new(),
+            conflict_tabs: HashSet::new(),
+            home_cache_projects: Vec::new(),
+            home_cache_recent: Vec::new(),
+            home_cache_at: std::time::Instant::now(),
+            home_cache_init: false,
             focus_handle,
             canvas_bounds,
-            selected: None,
+            selected: HashSet::new(),
+            marquee: None,
+            clipboard: None,
+            paste_count: 0,
+            context_menu: None,
             pending_from: None,
             pending_end: point(px(0.), px(0.)),
             dragging: None,
             panning_from: None,
+            right_down_at: None,
             panning_start_pan: point(px(0.), px(0.)),
             pan: point(px(0.), px(0.)),
             running: true,
             tick_ms: 80,
             instant: false,
-            zoom: std::env::var("LOGIX_ZOOM")
-                .ok()
-                .and_then(|z| z.parse::<f32>().ok())
-                .map(|z| z.clamp(0.1, 3.))
-                .unwrap_or(1.),
-            library: {
-                let mut v = builtin_ics();
-                v.extend(load_ic_library());
-                v
-            },
+            zoom,
+            library: Vec::new(),
             dialog: None,
             clock_menu: None,
             matrix_menu: None,
             last_sim_sig: 0,
-            status,
+            status: "Ready".into(),
             add_offset: 0,
             last_notify: std::time::Instant::now(),
-            autosave_json,
+            autosave_json: String::new(),
         };
+        app.refresh_library();
+
+        // Startup: an explicit file wins, then the saved session
+        // (project + tabs), then --demo / legacy autosave / empty scratch.
+        if let Some(path) = open_file {
+            app.open_path(path, cx);
+        } else {
+            let session = project::load_session();
+            let mut restored_any = false;
+            if let Some(root) = session.project.clone() {
+                if Project::open(root.clone()).is_ok() {
+                    app.do_open_project(root, cx);
+                    restored_any = true;
+                }
+            }
+            for tab_path in &session.tabs {
+                if tab_path.exists() {
+                    app.open_path(tab_path.clone(), cx);
+                    restored_any = true;
+                }
+            }
+            if restored_any {
+                // Re-activate the previously active tab.
+                if let Some(active_path) = session.tabs.get(session.active) {
+                    if let Some(ix) = app.tabs.iter().position(|t| t.path.as_ref() == Some(active_path)) {
+                        app.switch_tab(ix, cx);
+                    }
+                }
+                app.persist_session();
+            } else if demo {
+                let mut c = Circuit::demo();
+                c.settle(1);
+                app.tabs.push(DocTab::scratch("Demo", c));
+                app.switch_tab(1, cx);
+                app.tabs[1].dirty = false;
+                app.status = "Demo circuit loaded (half adder + blinker)".into();
+            } else if PathBuf::from(autosave_path()).exists() {
+                match project::load_circuit_doc(&PathBuf::from(autosave_path())) {
+                    Ok(doc) if !doc.circuit.components.is_empty() => {
+                        app.tabs.push(DocTab::scratch("Restored", doc.circuit));
+                        app.switch_tab(1, cx);
+                        app.status = "Restored your last session — DEMO loads the sample circuit".into();
+                    }
+                    _ => {
+                        app.status = "Ready — open a project or press DEMO for a sample".into();
+                        cx.notify();
+                    }
+                }
+            } else {
+                app.status = "Ready — open a project or press DEMO for a sample".into();
+                cx.notify();
+            }
+        }
+
+        app.autosave_json = serde_json::to_string(&app.circuit).unwrap_or_default();
 
         // Test/verification hooks (harmless in normal use).
         if std::env::var("LOGIX_DIALOG").is_ok() {
-            app.open_compile_dialog(cx);
+            app.selected = app.circuit.components.keys().copied().collect();
+            app.open_convert_dialog(cx);
         }
         if std::env::var("LOGIX_CLKMENU").is_ok() {
             if let Some(id) = app
@@ -222,7 +636,7 @@ impl LogixApp {
                     .await;
                 if this
                     .update(cx, |a, cx| {
-                        if a.running {
+                        if a.running && !a.is_home() {
                             if instant {
                                 a.circuit.tick_instant(a.tick_ms);
                             } else {
@@ -235,11 +649,23 @@ impl LogixApp {
                                 a.last_sim_sig = sig;
                                 cx.notify();
                             }
+                            // Keep the tab record in sync with the live sim.
+                            a.store_active_tab();
                         }
                         // Autosave roughly every ~2s of wall time.
                         n += 1;
                         if n % 25 == 0 {
                             a.autosave();
+                            a.persist_session();
+                        }
+                        // Drain file-watcher events (explorer auto-refresh).
+                        let changed: Vec<std::path::PathBuf> = a
+                            .watcher
+                            .as_ref()
+                            .map(|w| w.drain_changed())
+                            .unwrap_or_default();
+                        if !changed.is_empty() {
+                            a.on_project_files_changed(changed, cx);
                         }
                     })
                     .is_err()
@@ -253,8 +679,86 @@ impl LogixApp {
         app
     }
 
+    /// React to on-disk changes (file watcher): rescan, rebuild the library,
+    /// and reconcile open tabs. Clean tabs reload silently; dirty tabs are
+    /// flagged so the user can decide (save overwrites, close discards).
+    fn on_project_files_changed(&mut self, changed: Vec<PathBuf>, cx: &mut Context<Self>) {
+        self.tree_cache = None;
+        self.refresh_library();
+        let mut reloaded = 0;
+        let mut conflicts = 0;
+        for ix in 0..self.tabs.len() {
+            let path = match self.tabs[ix].path.clone() {
+                Some(p) => p,
+                None => continue,
+            };
+            let relevant = changed.iter().any(|c| c == &path || path.starts_with(c));
+            if !relevant {
+                continue;
+            }
+            if !path.exists() {
+                self.status = format!(
+                    "\"{}\" was deleted on disk — save to restore it, or close the tab",
+                    self.tabs[ix].title
+                )
+                .into();
+                continue;
+            }
+            let bytes = std::fs::read_to_string(&path).unwrap_or_default();
+            let known = self.saved_json.get(&path).cloned().unwrap_or_default();
+            if bytes == known {
+                continue;
+            }
+            if self.tabs[ix].dirty {
+                self.conflict_tabs.insert(ix);
+                conflicts += 1;
+                continue;
+            }
+            // Clean tab: reload in place.
+            let reloaded_ok = match self.tabs[ix].format {
+                DocFormat::Circuit => project::load_circuit_doc(&path).ok().map(|doc| {
+                    self.tabs[ix].circuit = doc.circuit;
+                    self.tabs[ix].doc_id = doc.id;
+                    true
+                }),
+                DocFormat::Ic => project::load_ic_doc(&path).ok().map(|doc| {
+                    self.tabs[ix].circuit = doc.def.inner.as_ref().clone();
+                    self.tabs[ix].ic = Some(doc.def);
+                    self.tabs[ix].ic_desc = doc.description;
+                    self.tabs[ix].doc_id = doc.id;
+                    true
+                }),
+                DocFormat::Home => None,
+            }
+            .unwrap_or(false);
+            if reloaded_ok {
+                self.saved_json.insert(path, bytes);
+                if ix == self.active {
+                    self.load_tab_state(ix, cx);
+                }
+                reloaded += 1;
+            }
+        }
+        if reloaded > 0 {
+            self.refresh_ic_instances(cx);
+            self.status = format!("Reloaded {reloaded} file(s) changed on disk").into();
+        }
+        if conflicts > 0 {
+            self.status = format!(
+                "{conflicts} open file(s) changed on disk with unsaved edits (! in tabs)"
+            )
+            .into();
+        }
+        if reloaded > 0 || conflicts > 0 {
+            cx.notify();
+        }
+    }
+
     /// Persist the circuit to disk if it changed since the last write.
     fn autosave(&mut self) {
+        if self.is_home() {
+            return;
+        }
         self.circuit.sync_frame_data();
         let json = serde_json::to_string(&self.circuit).unwrap_or_default();
         if !json.is_empty() && json != self.autosave_json {
@@ -354,12 +858,90 @@ impl LogixApp {
 
     /// Routes keystrokes to the compile dialog / clock menu when open.
     fn root_key_down(&mut self, ev: &KeyDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.dialog.is_none() && self.clock_menu.is_none() && self.matrix_menu.is_none() {
-            return; // normal key handling
-        }
         let k = &ev.keystroke;
         let modifier_combo = k.modifiers.control || k.modifiers.alt || k.modifiers.platform;
         let key = k.key.as_str().to_string();
+
+        // Unsaved-changes question: Enter = save & continue, D = discard, Esc = cancel.
+        if self.confirm.is_some() {
+            match key.as_str() {
+                "escape" => {
+                    self.confirm = None;
+                    self.status = "Cancelled".into();
+                    cx.notify();
+                }
+                "enter" => {
+                    self.apply_confirm(true, cx);
+                }
+                "d" if !modifier_combo => {
+                    self.apply_confirm(false, cx);
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Single-line prompt: type, Enter = OK, Esc = cancel.
+        if self.prompt.is_some() {
+            match key.as_str() {
+                "escape" => self.apply_prompt(false, cx),
+                "enter" => self.apply_prompt(true, cx),
+                "backspace" => {
+                    if let Some(p) = self.prompt.as_mut() {
+                        p.value.pop();
+                    }
+                    cx.notify();
+                }
+                single if single.chars().count() == 1 && !modifier_combo => {
+                    if let Some(p) = self.prompt.as_mut() {
+                        p.value.push_str(&key);
+                    }
+                    cx.notify();
+                }
+                _ => {}
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Rail search boxes: route typing into the focused field.
+        if let Some(field) = self.search_focus {
+            match key.as_str() {
+                "escape" | "enter" => {
+                    self.search_focus = None;
+                }
+                "backspace" => {
+                    match field {
+                        SearchField::Components => self.comp_search.pop(),
+                        SearchField::Ics => self.ic_search.pop(),
+                    };
+                }
+                single if single.chars().count() == 1 && !modifier_combo => {
+                    match field {
+                        SearchField::Components => self.comp_search.push_str(&key),
+                        SearchField::Ics => self.ic_search.push_str(&key),
+                    };
+                }
+                _ => {}
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        // Esc closes an open menu without touching anything else.
+        if key.as_str() == "escape" && (self.open_menu.is_some() || self.context_menu.is_some()) {
+            self.open_menu = None;
+            self.context_menu = None;
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+
+        if self.dialog.is_none() && self.clock_menu.is_none() && self.matrix_menu.is_none() {
+            return; // normal key handling
+        }
         let mut compile_now = false;
 
         if self.dialog.is_some() {
@@ -461,20 +1043,89 @@ impl LogixApp {
         }
     }
 
-    /// Open the compile-IC dialog with a default name.
-    fn open_compile_dialog(&mut self, cx: &mut Context<Self>) {
-        let n = self.library.len() + self.circuit.components.len() + 1;
-        self.dialog = Some(IcDialog {
-            name: format!("IC-{}", n),
-            desc: String::new(),
-            field: 0,
-        });
-        self.status = "Type a name for the chip…".into();
-        cx.notify();
+    /// Open the convert-to-IC dialog for the current selection.
+    /// Returns false (with a status hint) when the selection can't convert.
+    fn open_convert_dialog(&mut self, cx: &mut Context<Self>) -> bool {
+        match self.convert_plan() {
+            Ok(_) => {
+                let n = self.library.len() + self.circuit.components.len() + 1;
+                let mut options = Vec::new();
+                if let Some(p) = self.project.clone() {
+                    options.push((p.meta.name.clone(), p.root.clone()));
+                }
+                for proj in project::list_projects() {
+                    if Some(&proj.root) != self.project.as_ref().map(|p| &p.root) {
+                        options.push((proj.meta.name.clone(), proj.root.clone()));
+                    }
+                }
+                let dest_project = options.first().map(|(_, r)| r.clone());
+                self.dialog = Some(IcDialog {
+                    name: format!("IC-{}", n),
+                    desc: String::new(),
+                    field: 0,
+                    dest_project,
+                    dest_options: options,
+                });
+                self.status = "Name the chip, pick where it lives, ENTER converts…".into();
+                cx.notify();
+                true
+            }
+            Err(e) => {
+                self.status = e.into();
+                cx.notify();
+                false
+            }
+        }
     }
 
-    /// Compile the current canvas into an IC: save it to the ics folder,
-    /// register it in the palette and place an instance on the canvas.
+    /// Validate the current selection as IC material: needs ≥1 input-side
+    /// boundary (INPUT/BUTTON) and ≥1 output-side boundary (LED).
+    /// Returns (boundary inputs, boundary LEDs, crossing wires).
+    fn convert_plan(&self) -> Result<(Vec<CompId>, Vec<CompId>, usize), String> {
+        if self.is_home() || self.selected.is_empty() {
+            return Err("Select components first, then convert".into());
+        }
+        let mut inputs = Vec::new();
+        let mut leds = Vec::new();
+        for &id in &self.selected {
+            match self.circuit.components.get(&id).map(|c| c.kind) {
+                Some(Kind::Input) | Some(Kind::Button) => inputs.push(id),
+                Some(Kind::Led) => leds.push(id),
+                Some(_) => {}
+                None => return Err("Selection changed — try again".into()),
+            }
+        }
+        if inputs.is_empty() {
+            return Err("Converting needs at least one INPUT or BUTTON in the selection (they become input pins)".into());
+        }
+        if leds.is_empty() {
+            return Err("Converting needs at least one LED in the selection (it becomes an output pin)".into());
+        }
+        let crossing = self
+            .circuit
+            .wires
+            .iter()
+            .filter(|w| self.selected.contains(&w.from.comp) != self.selected.contains(&w.to.comp))
+            .count();
+        Ok((inputs, leds, crossing))
+    }
+
+    /// One-line summary of what converting the current selection would do.
+    fn convert_summary(&self) -> String {
+        match self.convert_plan() {
+            Ok((ins, leds, crossing)) => format!(
+                "{} in · {} out · {} external wire(s) will be cut",
+                ins.len(),
+                leds.len(),
+                crossing
+            ),
+            Err(e) => e,
+        }
+    }
+
+    /// Convert the current selection into a `.lic` IC: build the subcircuit,
+    /// save it (global library or a project), replace the selection with a
+    /// linked instance, and open the new file for editing.
     fn do_compile(&mut self, cx: &mut Context<Self>) {
         let Some(d) = self.dialog.take() else { return };
         let name = d.name.trim().to_string();
@@ -485,33 +1136,87 @@ impl LogixApp {
             return;
         }
         let desc = d.desc.trim().to_string();
-        match compile_ic(self.circuit.clone(), name.clone(), desc.clone()) {
+        let selected: std::collections::HashSet<CompId> = self.selected.clone();
+        let (boundary_in, boundary_led, crossing) = match self.convert_plan() {
+            Ok(plan) => plan,
+            Err(e) => {
+                // Selection changed while typing: keep the dialog open.
+                self.dialog = Some(d);
+                self.status = e.into();
+                cx.notify();
+                return;
+            }
+        };
+        let _ = (boundary_in, boundary_led);
+        // Build the sub-circuit from the selection (internal wires travel).
+        let mut sub = Circuit::empty();
+        let mut next = 1u32;
+        for &id in &selected {
+            if let Some(comp) = self.circuit.components.get(&id).cloned() {
+                let mut cloned = comp;
+                cloned.id = id;
+                sub.components.insert(id, cloned);
+                next = next.max(id + 1);
+            }
+        }
+        sub.next_id = next;
+        for w in &self.circuit.wires {
+            if selected.contains(&w.from.comp) && selected.contains(&w.to.comp) {
+                sub.wires.push(w.clone());
+            }
+        }
+        let def = match compile_ic(sub, name.clone(), desc.clone()) {
+            Ok(def) => def,
             Err(e) => {
                 self.dialog = Some(d);
                 self.status = e.into();
+                cx.notify();
+                return;
             }
-            Ok(mut def) => {
-                // Fill the working copy's state fields on the template.
-                def.inner.rebuild_sim_state();
-                for &cid in &def.input_ids {
-                    if let Some(bc) = def.inner.components.get_mut(&cid) {
-                        bc.state = false;
-                    }
-                }
-                let save_result = save_ic_def(&def);
-                self.library.push(def.clone());
-
-                // Place an instance at the centre of the view.
-                let (w, h) = ic_size(&def);
-                let spot = self.center_spot(w, h);
-                let id = self.circuit.add_ic(def, spot.0, spot.1);
-                self.selected = Some(id);
-                self.status = match save_result {
-                    Ok(path) => format!("IC '{}' compiled → {} (placed on canvas)", name, path.display()).into(),
-                    Err(e) => format!("IC '{}' compiled & placed — save failed: {e}", name).into(),
-                };
+        };
+        // Destination: global library or inside a project.
+        let (scope, dest_path) = match &d.dest_project {
+            None => (IcScope::Global, project::unique_doc_path(&ics_dir(), &sanitize_filename(&name), project::IC_EXT)),
+            Some(root) => (IcScope::Project, project::unique_doc_path(root, &sanitize_filename(&name), project::IC_EXT)),
+        };
+        let doc = project::IcDoc { id: def.id.clone(), name: name.clone(), description: desc, def: def.clone() };
+        if let Err(e) = project::save_ic_doc(&dest_path, &doc) {
+            self.dialog = Some(d);
+            self.status = format!("Save failed: {e}").into();
+            cx.notify();
+            return;
+        }
+        self.refresh_library();
+        // Replace the selection with a linked instance at its centre.
+        let (mut min_x, mut min_y, mut max_x, mut max_y) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+        for &id in &selected {
+            if let Some(c) = self.circuit.components.get(&id) {
+                let (w, h) = c.size();
+                min_x = min_x.min(c.x);
+                min_y = min_y.min(c.y);
+                max_x = max_x.max(c.x + w);
+                max_y = max_y.max(c.y + h);
             }
         }
+        for &id in &selected {
+            self.circuit.remove_comp(id);
+        }
+        let source = Some(IcSource { scope, id: def.id.clone() });
+        let (w, h) = ic_size(&def);
+        let cx0 = ((min_x + max_x) / 2. - w / 2.).clamp(24., 4000.);
+        let cy0 = ((min_y + max_y) / 2. - h / 2.).clamp(24., 4000.);
+        let new_id = self.circuit.add_ic_ref(def.clone(), source, Self::snap(cx0), Self::snap(cy0));
+        self.selected.clear();
+        self.selected.insert(new_id);
+        self.pending_from = None;
+        self.mark_dirty();
+        let done_msg = match crossing {
+            0 => format!("IC '{}' created → {} (opened for editing)", name, dest_path.display()),
+            n => format!("IC '{}' created → {} — {n} external wire(s) removed", name, dest_path.display()),
+        };
+        self.open_path(dest_path, cx);
+        // open_path sets its own status; restore the more informative one.
+        self.status = done_msg.into();
         cx.notify();
     }
 
@@ -539,6 +1244,21 @@ impl LogixApp {
         )
     }
 
+    /// Cycle the convert dialog's save destination: global → each project → global.
+    fn cycle_ic_dest(&mut self) {
+        let Some(d) = self.dialog.as_mut() else { return };
+        let next = match d
+            .dest_project
+            .as_ref()
+            .and_then(|r| d.dest_options.iter().position(|(_, rr)| rr == r))
+        {
+            None => d.dest_options.first().map(|(_, r)| r.clone()),
+            Some(i) if i + 1 < d.dest_options.len() => Some(d.dest_options[i + 1].1.clone()),
+            _ => None,
+        };
+        d.dest_project = next;
+    }
+
     /// Apply the typed size from the matrix menu.
     fn apply_matrix_menu(&mut self, cx: &mut Context<Self>) {
         if let Some(menu) = self.matrix_menu.take() {
@@ -546,6 +1266,7 @@ impl LogixApp {
                 Some((w, h)) => {
                     self.circuit.resize_matrix(menu.id, w, h);
                     self.status = format!("Matrix resized to {}x{}", w, h).into();
+                    self.mark_dirty();
                 }
                 None => {
                     self.status = format!(
@@ -590,11 +1311,15 @@ impl LogixApp {
                 c.period_us = us;
                 c.period_ms = (us / 1000).max(1);
                 c.acc_ms = 0;
+                self.mark_dirty();
             }
         }
     }
 
     fn canvas_scroll(&mut self, ev: &ScrollWheelEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
         let dy = match ev.delta {
             ScrollDelta::Pixels(p) => f32::from(p.y),
             ScrollDelta::Lines(l) => l.y,
@@ -615,38 +1340,47 @@ impl LogixApp {
     // ------------------------------------------------------------------
 
     fn canvas_mouse_down(&mut self, ev: &MouseDownEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        self.open_menu = None;
+        self.search_focus = None;
+        if self.is_home() {
+            cx.notify();
+            return;
+        }
         let Some(c) = self.to_canvas(ev.position) else {
             return;
         };
         match ev.button {
             MouseButton::Right => {
-                // Cut a wire when right-clicking near it; otherwise cancel pending wire.
-                if let Some(ix) = self.find_wire_at(c) {
-                    self.circuit.wires.remove(ix);
-                    self.status = "Wire removed".into();
-                    cx.notify();
-                } else if self.pending_from.is_some() {
+                if self.pending_from.is_some() {
+                    // Right-click cancels a pending wire.
                     self.pending_from = None;
                     self.status = "Wire cancelled".into();
                     cx.notify();
+                } else {
+                    // Right-drag pans; a plain right-click opens the menu on release.
+                    self.panning_from = Some(ev.position);
+                    self.panning_start_pan = self.pan;
+                    self.right_down_at = Some(ev.position);
                 }
             }
             MouseButton::Left => {
                 if self.pending_from.is_some() {
                     self.pending_from = None;
                     self.status = "Wire cancelled".into();
+                    cx.notify();
                 } else {
-                    self.selected = None;
-                    self.panning_from = Some(ev.position);
-                    self.panning_start_pan = self.pan;
+                    // Left-drag on empty space is a marquee selection.
+                    self.marquee = Some((c, c));
                 }
-                cx.notify();
             }
             _ => {}
         }
     }
 
     fn canvas_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
         // Nothing to track while idling — avoid triggering redraws on hover.
         if self.dragging.is_none() && self.panning_from.is_none() && self.pending_from.is_none() {
             return;
@@ -666,11 +1400,15 @@ impl LogixApp {
         }
 
         if let Some(d) = self.dragging.as_mut() {
-            let nx = Self::snap(f32::from((c - d.grab).x));
-            let ny = Self::snap(f32::from((c - d.grab).y));
-            if let Some(comp) = self.circuit.components.get_mut(&d.id) {
-                comp.x = nx.clamp(-8000., 8000.);
-                comp.y = ny.clamp(-8000., 8000.);
+            let dx = f32::from(c.x - d.down.x);
+            let dy = f32::from(c.y - d.down.y);
+            for (id, origin) in d.origins.clone() {
+                let nx = Self::snap(f32::from(origin.x) + dx);
+                let ny = Self::snap(f32::from(origin.y) + dy);
+                if let Some(comp) = self.circuit.components.get_mut(&id) {
+                    comp.x = nx.clamp(-8000., 8000.);
+                    comp.y = ny.clamp(-8000., 8000.);
+                }
             }
         } else if let Some(start_pos) = self.panning_from {
             // Pan 1:1 in screen pixels — completely independent of zoom.
@@ -678,58 +1416,222 @@ impl LogixApp {
             let dy = f32::from(ev.position.y - start_pos.y);
             self.pan.x = px((f32::from(self.panning_start_pan.x) + dx).clamp(-8000., 8000.));
             self.pan.y = px((f32::from(self.panning_start_pan.y) + dy).clamp(-8000., 8000.));
+        } else if self.marquee.is_some() {
+            // Live marquee selection.
+            self.marquee = Some((self.marquee.unwrap().0, c));
+            let sel = self.marquee_select(c);
+            self.selected = sel;
         } else if self.pending_from.is_some() {
             self.pending_end = c;
         }
         cx.notify();
     }
 
+    /// Topmost component whose body contains a canvas point, if any.
+    fn comp_at(&self, pos: Point<Pixels>) -> Option<CompId> {
+        // Later components paint on top.
+        let mut found = None;
+        for c in self.circuit.components.values() {
+            let (w, h) = c.size();
+            if f32::from(pos.x) >= c.x
+                && f32::from(pos.x) <= c.x + w
+                && f32::from(pos.y) >= c.y
+                && f32::from(pos.y) <= c.y + h
+            {
+                found = Some(c.id);
+            }
+        }
+        found
+    }
+
+    /// True when placing `def` here would create an IC containment loop:
+    /// the IC already (transitively) contains the document being edited.
+    pub fn would_create_loop(&self, def: &IcDef) -> bool {
+        let Some(tab) = self.tabs.get(self.active) else {
+            return false;
+        };
+        if tab.format != DocFormat::Ic {
+            return false;
+        }
+        def.inner.transitive_ic_ids().contains(&tab.doc_id)
+    }
+
+    fn select_all(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
+        self.selected = self.circuit.components.keys().copied().collect();
+        self.status = format!("{} selected", self.selected.len()).into();
+        cx.notify();
+    }
+
+    fn do_copy(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() || self.selected.is_empty() {
+            return;
+        }
+        self.clipboard = Some(self.circuit.copy_selection(&self.selected));
+        self.paste_count = 0;
+        self.status = format!("Copied {} component(s)", self.selected.len()).into();
+        cx.notify();
+    }
+
+    fn do_cut(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() || self.selected.is_empty() {
+            return;
+        }
+        self.clipboard = Some(self.circuit.copy_selection(&self.selected));
+        self.paste_count = 0;
+        let ids: Vec<CompId> = self.selected.iter().copied().collect();
+        for id in &ids {
+            self.circuit.remove_comp(*id);
+            if self.pending_from.map(|p| p.comp) == Some(*id) {
+                self.pending_from = None;
+            }
+        }
+        self.selected.clear();
+        self.mark_dirty();
+        self.status = format!("Cut {} component(s)", ids.len()).into();
+        self.settle_now(cx);
+    }
+
+    fn do_paste(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
+        let Some(payload) = self.clipboard.clone() else {
+            self.status = "Clipboard is empty".into();
+            cx.notify();
+            return;
+        };
+        if payload.components.is_empty() {
+            self.status = "Clipboard is empty".into();
+            cx.notify();
+            return;
+        }
+        self.paste_count += 1;
+        let d = 32. * self.paste_count.min(8) as f32;
+        let new_ids = self.circuit.paste_payload(&payload, d, d);
+        self.selected = new_ids.into_iter().collect();
+        project::refresh_instances(&mut self.circuit, &self.ic_lib);
+        self.mark_dirty();
+        self.status = format!("Pasted {} component(s)", payload.components.len()).into();
+        self.settle_now(cx);
+    }
+
+    /// Components whose bodies intersect the marquee rect ending at `cur`.
+    /// The rect starts where the drag began.
+    fn marquee_select(&self, cur: Point<Pixels>) -> HashSet<CompId> {
+        let Some((start, _)) = self.marquee else {
+            return HashSet::new();
+        };
+        Self::marquee_select_at(&self.circuit, start, cur)
+    }
+
+    /// Pure marquee hit-test (also used by tests).
+    pub fn marquee_select_at(
+        circuit: &Circuit,
+        start: Point<Pixels>,
+        cur: Point<Pixels>,
+    ) -> HashSet<CompId> {
+        let (x0, y0, x1, y1) = normalize_rect(start, cur);
+        circuit
+            .components
+            .values()
+            .filter(|c| {
+                let (w, h) = c.size();
+                rects_overlap(c.x, c.y, c.x + w, c.y + h, x0, y0, x1, y1)
+            })
+            .map(|c| c.id)
+            .collect()
+    }
+
     fn canvas_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
+        match ev.button {
+            MouseButton::Right => {
+                self.panning_from = None;
+                // Plain right-click (no pan) opens the context menu.
+                let moved = self.right_down_at.map(|down| {
+                    let dx = f32::from(ev.position.x - down.x);
+                    let dy = f32::from(ev.position.y - down.y);
+                    (dx * dx + dy * dy).sqrt()
+                }).unwrap_or(f32::MAX);
+                self.right_down_at = None;
+                if moved < 5. {
+                    self.open_context_menu(ev.position, cx);
+                } else {
+                    cx.notify();
+                }
+                return;
+            }
+            MouseButton::Left => {}
+            _ => return,
+        }
         if let Some(d) = self.dragging.take() {
             if let Some(c) = self.to_canvas(ev.position) {
                 // A click = press and release within a few screen pixels.
                 let moved = (f32::from(c.x - d.down.x).powi(2) + f32::from(c.y - d.down.y).powi(2)).sqrt();
                 if moved < 5. / self.zoom.max(0.1) {
-                    let kind = self
-                        .circuit
-                        .components
-                        .get(&d.id)
-                        .map(|c| c.kind)
-                        .unwrap_or(Kind::Led);
-                    match kind {
-                        Kind::Input => {
-                            self.circuit.toggle_input(d.id);
-                            self.status = "Input toggled".into();
-                            self.settle_now(cx);
+                    // Click on a component: toggle inputs/clocks.
+                    if let Some(&grabbed) = d.ids.first() {
+                        let kind = self
+                            .circuit
+                            .components
+                            .get(&grabbed)
+                            .map(|c| c.kind)
+                            .unwrap_or(Kind::Led);
+                        match kind {
+                            Kind::Input => {
+                                self.circuit.toggle_input(grabbed);
+                                self.status = "Input toggled".into();
+                                self.mark_dirty();
+                                self.settle_now(cx);
+                            }
+                            Kind::Clock => {
+                                self.circuit.cycle_clock_period(grabbed);
+                                let us = self
+                                    .circuit
+                                    .components
+                                    .get(&grabbed)
+                                    .map(|c| {
+                                        if c.period_us > 0 {
+                                            c.period_us
+                                        } else {
+                                            c.period_ms.max(1) * 1000
+                                        }
+                                    })
+                                    .unwrap_or(500_000);
+                                self.status = format!("Clock period: {}", fmt_period_us(us)).into();
+                                self.mark_dirty();
+                            }
+                            _ => {}
                         }
-                        Kind::Clock => {
-                            self.circuit.cycle_clock_period(d.id);
-                            let us = self
-                                .circuit
-                                .components
-                                .get(&d.id)
-                                .map(|c| {
-                                    if c.period_us > 0 {
-                                        c.period_us
-                                    } else {
-                                        c.period_ms.max(1) * 1000
-                                    }
-                                })
-                                .unwrap_or(500_000);
-                            self.status = format!("Clock period: {}", fmt_period_us(us)).into();
+                        // Momentary button: released -> output low again.
+                        if self.circuit.components.get(&grabbed).map(|c| c.kind) == Some(Kind::Button) {
+                            if let Some(comp) = self.circuit.components.get_mut(&grabbed) {
+                                comp.state = false;
+                                comp.out = false;
+                            }
+                            self.mark_dirty();
                         }
-                        _ => {}
                     }
-                }
-
-                // Momentary button: released -> output low again.
-                if self.circuit.components.get(&d.id).map(|c| c.kind) == Some(Kind::Button) {
-                    if let Some(comp) = self.circuit.components.get_mut(&d.id) {
-                        comp.state = false;
-                        comp.out = false;
-                    }
+                } else {
+                    // An actual drag-move: the document changed.
+                    self.mark_dirty();
                 }
             }
+        } else if let Some((start, _)) = self.marquee.take() {
+            // Marquee finished on release (selection was updated live).
+            if let Some(c) = self.to_canvas(ev.position) {
+                self.selected = Self::marquee_select_at(&self.circuit, start, c);
+            }
+            self.status = if self.selected.is_empty() {
+                "Selection cleared".into()
+            } else {
+                format!("{} selected", self.selected.len()).into()
+            };
         }
         self.panning_from = None;
 
@@ -749,6 +1651,8 @@ impl LogixApp {
                                 Ok(()) => {
                                     self.pending_from = None;
                                     self.status = "Wire connected".into();
+                                    self.mark_dirty();
+                                    self.settle_now(cx);
                                 }
                                 Err(e) => {
                                     self.status = e.into();
@@ -762,11 +1666,32 @@ impl LogixApp {
         cx.notify();
     }
 
-    fn component_mouse_down(&mut self, id: CompId, pos: Point<Pixels>, cx: &mut Context<Self>) {
+    fn component_mouse_down(&mut self, id: CompId, pos: Point<Pixels>, ctrl: bool, cx: &mut Context<Self>) {
         let Some(c) = self.to_canvas(pos) else {
             return;
         };
-        self.selected = Some(id);
+        self.search_focus = None;
+        self.context_menu = None;
+        self.open_menu = None;
+        // Ctrl+click toggles membership without starting a drag.
+        if ctrl {
+            if self.selected.contains(&id) {
+                self.selected.remove(&id);
+                self.status = format!("{} selected", self.selected.len()).into();
+            } else {
+                self.selected.insert(id);
+                self.status = format!("{} selected", self.selected.len()).into();
+            }
+            cx.notify();
+            cx.stop_propagation();
+            return;
+        }
+        // Plain click: select only this one, unless it's already part of a
+        // group (then the whole group moves together).
+        if !self.selected.contains(&id) {
+            self.selected.clear();
+            self.selected.insert(id);
+        }
         if let Some(comp) = self.circuit.components.get(&id) {
             if let Some(def) = &comp.ic {
                 self.status = if def.description.is_empty() {
@@ -782,11 +1707,16 @@ impl LogixApp {
                 comp.state = true;
                 comp.out = true;
             }
-            let comp_pos = point(px(comp.x), px(comp.y));
+            let mut origins = std::collections::HashMap::new();
+            for &mid in &self.selected.clone() {
+                if let Some(m) = self.circuit.components.get(&mid) {
+                    origins.insert(mid, point(px(m.x), px(m.y)));
+                }
+            }
             self.dragging = Some(DragState {
-                id,
-                grab: c - comp_pos,
+                ids: self.selected.iter().copied().collect(),
                 down: c,
+                origins,
             });
         }
         cx.stop_propagation();
@@ -797,6 +1727,7 @@ impl LogixApp {
         let Some(c) = self.to_canvas(pos) else {
             return;
         };
+        self.search_focus = None;
         self.pending_end = c;
         let Some(p) = self.pending_from else {
             self.pending_from = Some(pref);
@@ -824,6 +1755,7 @@ impl LogixApp {
             Ok(()) => {
                 self.pending_from = None;
                 self.status = "Wire connected".into();
+                self.mark_dirty();
                 self.settle_now(cx);
             }
             Err(e) => {
@@ -839,26 +1771,42 @@ impl LogixApp {
     // ------------------------------------------------------------------
 
     fn remove_component(&mut self, id: CompId, cx: &mut Context<Self>) {
-        self.circuit.remove_comp(id);
-        if self.selected == Some(id) {
-            self.selected = None;
-        }
-        if self.pending_from.map(|p| p.comp) == Some(id) {
-            self.pending_from = None;
-        }
+        self.remove_component_nosel(id, cx);
+        self.selected.remove(&id);
         self.status = "Component deleted".into();
+        self.mark_dirty();
         cx.notify();
     }
 
     fn delete_selected(&mut self, _: &DeleteSelection, _w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected.take() {
-            self.remove_component(id, cx);
-        }
+        self.delete_selected_now(cx);
+    }
+
+    fn copy_selection(&mut self, _: &CopySelection, _w: &mut Window, cx: &mut Context<Self>) {
+        self.do_copy(cx);
+    }
+
+    fn cut_selection(&mut self, _: &CutSelection, _w: &mut Window, cx: &mut Context<Self>) {
+        self.do_cut(cx);
+    }
+
+    fn paste_selection(&mut self, _: &PasteSelection, _w: &mut Window, cx: &mut Context<Self>) {
+        self.do_paste(cx);
+    }
+
+    fn select_all_action(&mut self, _: &SelectAll, _w: &mut Window, cx: &mut Context<Self>) {
+        self.select_all(cx);
+    }
+
+    fn convert_selection(&mut self, _: &ConvertSelection, _w: &mut Window, cx: &mut Context<Self>) {
+        self.open_convert_dialog(cx);
     }
 
     fn cancel_pending(&mut self, _: &CancelPending, _w: &mut Window, cx: &mut Context<Self>) {
         self.pending_from = None;
-        self.selected = None;
+        self.selected.clear();
+        self.marquee = None;
+        self.context_menu = None;
         cx.notify();
     }
 
@@ -868,43 +1816,7 @@ impl LogixApp {
         _w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if let Some(id) = self.selected {
-            if let Some(comp) = self.circuit.components.get(&id).cloned() {
-                let kind = comp.kind;
-                let new_id = self.circuit.next_id;
-                self.circuit.next_id = self.circuit.next_id.wrapping_add(1);
-                let mut cloned = comp.clone();
-                cloned.id = new_id;
-                cloned.x = (comp.x + 32.).clamp(-8000., 8000.);
-                cloned.y = (comp.y + 32.).clamp(-8000., 8000.);
-                cloned.acc_ms = 0;
-                // Fresh simulation state, preserving configuration.
-                cloned.inputs = vec![false; cloned.num_inputs()];
-                if cloned.ic.is_some() {
-                    cloned.outs = vec![false; cloned.num_outputs()];
-                    cloned.out = false;
-                    if let Some(def) = cloned.ic.as_ref() {
-                        cloned.inner = def.inner.as_ref().clone();
-                        cloned.inner.rebuild_sim_state();
-                    }
-                } else {
-                    cloned.outs.clear();
-                    cloned.out = if kind.is_stateful() { cloned.state } else { false };
-                    // Matrix keeps its size; frame is cloned as-is.
-                    if kind == Kind::Matrix
-                        && cloned.frame.len()
-                            != (cloned.mx_w as usize) * (cloned.mx_h as usize)
-                    {
-                        cloned.frame =
-                            vec![false; (cloned.mx_w as usize) * (cloned.mx_h as usize)];
-                    }
-                }
-                self.circuit.components.insert(new_id, cloned);
-                self.selected = Some(new_id);
-                self.status = format!("Duplicated {}", kind.name()).into();
-                self.settle_now(cx);
-            }
-        }
+        self.duplicate_selected_now(cx);
     }
 
     fn toggle_run(&mut self, _: &ToggleRun, _w: &mut Window, cx: &mut Context<Self>) {
@@ -943,10 +1855,14 @@ impl LogixApp {
     }
 
     fn do_clear(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
         self.circuit = Circuit::empty();
-        self.selected = None;
+        self.selected.clear();
         self.pending_from = None;
         self.status = "Canvas cleared".into();
+        self.mark_dirty();
         cx.notify();
     }
 
@@ -955,14 +1871,29 @@ impl LogixApp {
     }
 
     fn do_load_demo(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            // Open the demo in its own tab instead of clobbering Home.
+            self.tabs.push(DocTab::scratch("Demo", Circuit::demo()));
+            self.active = self.tabs.len() - 1;
+            self.load_tab_state(self.active, cx);
+            self.status = "Demo circuit loaded (half adder + blinker)".into();
+            self.persist_session();
+            return;
+        }
         self.circuit = Circuit::demo();
-        self.selected = None;
+        self.selected.clear();
         self.pending_from = None;
         self.status = "Demo circuit loaded (half adder + blinker)".into();
+        self.mark_dirty();
         cx.notify();
     }
 
     fn add_component(&mut self, kind: Kind, cx: &mut Context<Self>) {
+        if self.is_home() {
+            self.status = "Open a circuit tab first".into();
+            cx.notify();
+            return;
+        }
         let (w, h) = kind_size(kind);
         let b = self
             .canvas_bounds
@@ -976,8 +1907,10 @@ impl LogixApp {
         let x = Self::snap((center_x - w / 2.).clamp(24., 4000.) + jitter - 48.);
         let y = Self::snap((center_y - h / 2.).clamp(24., 4000.) + jitter - 48.);
         let id = self.circuit.add(kind, x, y);
-        self.selected = Some(id);
+        self.selected.clear();
+        self.selected.insert(id);
         self.status = format!("Added {}", kind.name()).into();
+        self.mark_dirty();
         cx.notify();
     }
 
@@ -990,45 +1923,7 @@ impl LogixApp {
     }
 
     fn do_save(&mut self, cx: &mut Context<Self>) {
-        self.status = "Saving…".into();
-        cx.notify();
-        cx.spawn(async move |this, cx| {
-            use std::path::Path;
-            let default_path = default_circuit_path();
-            let rx = cx.update(|cx| {
-                cx.prompt_for_new_path(Path::new(&default_path), Some("logix-circuit.json"))
-            });
-            let picked = match rx {
-                Ok(rx) => match rx.await {
-                    Ok(Ok(Some(p))) => Some(p),
-                    Ok(Ok(None)) => None, // user cancelled
-                    Ok(Err(_)) => None,   // portal unavailable -> fall back to default
-                    Err(_) => None,
-                },
-                Err(_) => None,
-            };
-            let path = picked.unwrap_or_else(|| {
-                let mut p = default_circuit_path();
-                p.set_extension("json");
-                p
-            });
-            let json = match this.update(cx, |a, _| {
-                a.circuit.sync_frame_data();
-                serde_json::to_string_pretty(&a.circuit).unwrap_or_else(|_| "{}".into())
-            }) {
-                Ok(j) => j,
-                Err(_) => return,
-            };
-            let res = std::fs::write(&path, json);
-            let _ = this.update(cx, |a, cx| {
-                a.status = match res {
-                    Ok(()) => format!("Saved to {}", path.display()).into(),
-                    Err(e) => format!("Save failed: {e}").into(),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
+        self.save_active_tab(cx);
     }
 
     fn load_circuit(&mut self, _: &LoadCircuit, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1043,41 +1938,649 @@ impl LogixApp {
                 cx.prompt_for_paths(gpui::PathPromptOptions {
                     files: true,
                     directories: false,
-                    multiple: false,
-                    prompt: Some("Load circuit".into()),
+                    multiple: true,
+                    prompt: Some("Open circuits / ICs".into()),
                 })
             });
             let picked = match rx {
                 Ok(rx) => match rx.await {
-                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    Ok(Ok(Some(paths))) => paths,
+                    _ => Vec::new(),
+                },
+                Err(_) => Vec::new(),
+            };
+            let _ = this.update(cx, |a, cx| {
+                if picked.is_empty() {
+                    a.status = "Open cancelled".into();
+                    cx.notify();
+                    return;
+                }
+                for path in picked {
+                    a.open_path(path, cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------
+    // Documents & tabs
+    // ------------------------------------------------------------------
+
+    fn is_home(&self) -> bool {
+        self.tabs.get(self.active).map(|t| t.format == DocFormat::Home).unwrap_or(true)
+    }
+
+    /// Push the live working state into the active tab record.
+    fn store_active_tab(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if tab.format == DocFormat::Home {
+                return;
+            }
+            tab.circuit = self.circuit.clone();
+            tab.selection = self.selected.clone();
+            tab.pan = self.pan;
+            tab.zoom = self.zoom;
+            if tab.path.is_none() && tab.circuit.components.is_empty() && tab.format == DocFormat::Circuit {
+                tab.dirty = false;
+            }
+        }
+    }
+
+    /// Pull a tab record into the live working state.
+    fn load_tab_state(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if let Some(tab) = self.tabs.get(ix) {
+            self.circuit = tab.circuit.clone();
+            self.selected = tab.selection.clone();
+            self.pan = tab.pan;
+            self.zoom = tab.zoom;
+            self.pending_from = None;
+            self.pending_end = point(px(0.), px(0.));
+            self.dragging = None;
+            self.panning_from = None;
+            self.clock_menu = None;
+            self.matrix_menu = None;
+            self.dialog = None;
+            self.circuit.rebuild_sim_state_capped(project::MAX_IC_DEPTH);
+            self.last_sim_sig = sim_signature(&self.circuit);
+            cx.notify();
+        }
+    }
+
+    fn switch_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix >= self.tabs.len() || ix == self.active {
+            return;
+        }
+        self.store_active_tab();
+        self.active = ix;
+        self.open_menu = None;
+        self.search_focus = None;
+        self.context_menu = None;
+        self.dragging = None;
+        self.panning_from = None;
+        self.marquee = None;
+        self.pending_from = None;
+        self.load_tab_state(ix, cx);
+        self.persist_session();
+    }
+
+    fn mark_dirty(&mut self) {
+        if let Some(tab) = self.tabs.get_mut(self.active) {
+            if tab.format != DocFormat::Home {
+                tab.dirty = true;
+            }
+        }
+    }
+
+    /// Absolute pin for the tab row / menus: file tabs only.
+    fn file_tabs(&self) -> Vec<usize> {
+        self.tabs
+            .iter()
+            .enumerate()
+            .filter(|(_, t)| t.path.is_some())
+            .map(|(i, _)| i)
+            .collect()
+    }
+
+    fn open_circuit_doc(&mut self, path: PathBuf, doc: project::CircuitDoc, cx: &mut Context<Self>) {
+        self.store_active_tab();
+        // Focus the tab if it's already open.
+        if let Some(ix) = self.tabs.iter().position(|t| t.path.as_ref() == Some(&path)) {
+            self.active = ix;
+            self.load_tab_state(ix, cx);
+            self.status = format!("Already open: {}", path.display()).into();
+            return;
+        }
+        let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_string();
+        self.tabs.push(DocTab {
+            title,
+            path: Some(path.clone()),
+            format: DocFormat::Circuit,
+            doc_id: doc.id,
+            dirty: false,
+            circuit: doc.circuit,
+            ic: None,
+            ic_desc: String::new(),
+            selection: HashSet::new(),
+            pan: point(px(0.), px(0.)),
+            zoom: self.zoom,
+        });
+        self.active = self.tabs.len() - 1;
+        self.load_tab_state(self.active, cx);
+        self.push_recent(path.clone());
+        self.saved_json.insert(path.clone(), std::fs::read_to_string(&path).unwrap_or_default());
+        self.status = format!("Opened {}", self.tabs[self.active].title).into();
+        self.persist_session();
+    }
+
+    /// Open any supported file by extension (`.lcr` circuits incl. legacy
+    /// `.json`, `.lic` editable ICs).
+    fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
+        if ext == project::IC_EXT {
+            match project::load_ic_doc(&path) {
+                Ok(doc) => self.open_ic_doc(path, doc, cx),
+                Err(e) => {
+                    self.status = format!("Couldn't open IC: {e}").into();
+                    cx.notify();
+                }
+            }
+            return;
+        }
+        match project::load_circuit_doc(&path) {
+            Ok(doc) => self.open_circuit_doc(path, doc, cx),
+            Err(e) => {
+                self.status = format!("Couldn't open: {e}").into();
+                cx.notify();
+            }
+        }
+    }
+
+    fn open_ic_doc(&mut self, path: PathBuf, doc: project::IcDoc, cx: &mut Context<Self>) {
+        self.store_active_tab();
+        if let Some(ix) = self.tabs.iter().position(|t| t.path.as_ref() == Some(&path)) {
+            self.active = ix;
+            self.load_tab_state(ix, cx);
+            self.status = format!("Already open: {}", path.display()).into();
+            return;
+        }
+        let title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_string();
+        let mut inner = doc.def.inner.as_ref().clone();
+        inner.rebuild_sim_state_capped(project::MAX_IC_DEPTH);
+        self.tabs.push(DocTab {
+            title,
+            path: Some(path.clone()),
+            format: DocFormat::Ic,
+            doc_id: doc.id,
+            dirty: false,
+            circuit: inner,
+            ic: Some(doc.def),
+            ic_desc: doc.description,
+            selection: HashSet::new(),
+            pan: point(px(0.), px(0.)),
+            zoom: self.zoom,
+        });
+        self.active = self.tabs.len() - 1;
+        self.load_tab_state(self.active, cx);
+        self.push_recent(path.clone());
+        self.saved_json.insert(path.clone(), std::fs::read_to_string(&path).unwrap_or_default());
+        self.status = format!("Opened IC {}", self.tabs[self.active].title).into();
+        self.persist_session();
+    }
+
+    /// Save the active tab. Returns false when there was nothing to do or a
+    /// Save-As dialog was opened instead.
+    fn save_active_tab(&mut self, cx: &mut Context<Self>) -> bool {
+        let ix = self.active;
+        self.save_tab(ix, cx)
+    }
+
+    fn save_tab(&mut self, ix: usize, cx: &mut Context<Self>) -> bool {
+        let (format, path, title) = match self.tabs.get(ix) {
+            Some(t) => (t.format, t.path.clone(), t.title.clone()),
+            None => return false,
+        };
+        if format == DocFormat::Home {
+            return false;
+        }
+        let Some(path) = path else {
+            self.prompt_save_as(ix, cx);
+            return false;
+        };
+        // Sync the live canvas back into the tab record first.
+        if ix == self.active {
+            self.store_active_tab();
+        }
+        let ok = match format {
+            DocFormat::Circuit => {
+                let tab = &self.tabs[ix];
+                let doc = project::CircuitDoc { id: tab.doc_id.clone(), name: title.clone(), circuit: tab.circuit.clone() };
+                match project::save_circuit_doc(&path, &doc) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        self.status = format!("Save failed: {e}").into();
+                        cx.notify();
+                        false
+                    }
+                }
+            }
+            DocFormat::Ic => self.save_ic_tab_compiled(ix, &path, cx),
+            DocFormat::Home => false,
+        };
+        if ok {
+            if let Some(tab) = self.tabs.get_mut(ix) {
+                tab.dirty = false;
+                tab.title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_string();
+            }
+            // IC saves refresh every live instance (project + global + open docs).
+            if format == DocFormat::Ic {
+                self.refresh_ic_instances(cx);
+            }
+            self.push_recent(path.clone());
+            self.saved_json.insert(path.clone(), std::fs::read_to_string(&path).unwrap_or_default());
+            self.conflict_tabs.remove(&ix);
+            self.status = format!("Saved {}", path.display()).into();
+            self.persist_session();
+            cx.notify();
+        }
+        ok
+    }
+
+    /// Recompile an IC tab's canvas into its definition (keeping its stable
+    /// id) and write the `.lic` file.
+    fn save_ic_tab_compiled(&mut self, ix: usize, path: &PathBuf, cx: &mut Context<Self>) -> bool {
+        let (old_id, old_name) = match self.tabs.get(ix).and_then(|t| t.ic.as_ref()) {
+            Some(def) => (def.id.clone(), def.name.clone()),
+            None => (uuid::Uuid::new_v4().to_string(), String::new()),
+        };
+        let name = if old_name.is_empty() {
+            path.file_stem().and_then(|s| s.to_str()).unwrap_or("IC").to_string()
+        } else {
+            old_name
+        };
+        let circuit = self.tabs[ix].circuit.clone();
+        match compile_ic(circuit, name.clone(), self.tabs[ix].ic_desc.clone()) {
+            Ok(mut def) => {
+                def.id = old_id.clone();
+                let doc = project::IcDoc { id: old_id, name, description: self.tabs[ix].ic_desc.clone(), def };
+                match project::save_ic_doc(path, &doc) {
+                    Ok(()) => {
+                        // Keep the tab's live def in sync with what we saved.
+                        if let Some(tab) = self.tabs.get_mut(ix) {
+                            tab.ic = Some(doc.def.clone());
+                            tab.ic_desc = doc.description.clone();
+                        }
+                        true
+                    }
+                    Err(e) => {
+                        self.status = format!("Save failed: {e}").into();
+                        cx.notify();
+                        false
+                    }
+                }
+            }
+            Err(e) => {
+                self.status = format!("Can't save IC: {e}").into();
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    /// Save-As via the native file picker (default name = tab title).
+    fn prompt_save_as(&mut self, ix: usize, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.get(ix) else { return };
+        if tab.format == DocFormat::Home {
+            return;
+        }
+        let ext = match tab.format {
+            DocFormat::Ic => project::IC_EXT,
+            _ => project::CIRCUIT_EXT,
+        };
+        let default_name = format!("{}.{}", tab.title, ext);
+        let start = self.project.as_ref().map(|p| p.root.clone()).unwrap_or_else(default_circuit_path);
+        self.status = "Choose where to save…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            use std::path::Path;
+            let rx = cx.update(|cx| cx.prompt_for_new_path(Path::new(&start), Some(default_name.as_str())));
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(p))) => Some(p),
                     _ => None,
                 },
                 Err(_) => None,
             };
-            let path = picked.unwrap_or_else(default_circuit_path);
-            let contents = std::fs::read_to_string(&path);
             let _ = this.update(cx, |a, cx| {
-                match contents
-                    .as_deref()
-                    .map_err(|e| e.to_string())
-                    .and_then(|s| serde_json::from_str::<Circuit>(s).map_err(|e| e.to_string()))
-                {
-                    Ok(mut loaded) => {
-                        loaded.rebuild_sim_state();
-                        loaded.settle(1);
-                        a.circuit = loaded;
-                        a.selected = None;
-                        a.pending_from = None;
-                        a.status = format!("Loaded {}", path.display()).into();
+                if let Some(mut path) = picked {
+                    if path.extension().is_none() {
+                        path.set_extension(ext);
                     }
-                    Err(e) => {
-                        a.status = format!("Load failed: {e}").into();
+                    if let Some(tab) = a.tabs.get_mut(ix) {
+                        tab.path = Some(path.clone());
+                        tab.title = path.file_stem().and_then(|s| s.to_str()).unwrap_or("Untitled").to_string();
                     }
+                    a.save_tab(ix, cx);
+                } else {
+                    a.status = "Save cancelled".into();
+                    cx.notify();
                 }
-                cx.notify();
             });
         })
         .detach();
+    }
+
+    fn save_all_tabs(&mut self, cx: &mut Context<Self>) {
+        // Save-As prompts are async; save what has a path now, prompt for the rest.
+        let mut pending_as = Vec::new();
+        for ix in 0..self.tabs.len() {
+            let needs_as = self.tabs[ix].path.is_none() && self.tabs[ix].format != DocFormat::Home;
+            if needs_as && self.tabs[ix].dirty {
+                pending_as.push(ix);
+            } else if self.tabs[ix].dirty {
+                self.save_tab(ix, cx);
+            }
+        }
+        if let Some(ix) = pending_as.into_iter().next() {
+            self.prompt_save_as(ix, cx);
+        } else {
+            self.status = "All saved".into();
+            cx.notify();
+        }
+    }
+
+    /// Close a tab, asking about unsaved changes first.
+    fn close_tab(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix == 0 || ix >= self.tabs.len() {
+            return; // Home is pinned
+        }
+        if self.tabs[ix].dirty {
+            let title = self.tabs[ix].title.clone();
+            self.confirm = Some(ConfirmState {
+                title: "Unsaved changes".into(),
+                message: format!("Save \"{title}\" before closing?"),
+                action: ConfirmAction::CloseTab(ix),
+                destructive: false,
+            });
+            cx.notify();
+            return;
+        }
+        self.close_tab_force(ix, cx);
+    }
+
+    fn close_tab_force(&mut self, ix: usize, cx: &mut Context<Self>) {
+        if ix == 0 || ix >= self.tabs.len() {
+            return;
+        }
+        let was_active = ix == self.active;
+        self.tabs.remove(ix);
+        if was_active {
+            self.active = ix.min(self.tabs.len() - 1);
+            self.load_tab_state(self.active, cx);
+        } else if ix < self.active {
+            self.active -= 1;
+        }
+        self.persist_session();
+        cx.notify();
+    }
+
+    /// Run `action` only when no dirty state blocks it; otherwise raise the
+    /// confirm dialog (file-backed tabs are saved first on confirm).
+    fn guard_dirty(&mut self, make_action: impl FnOnce() -> ConfirmAction, cx: &mut Context<Self>) -> bool {
+        if let Some(ix) = self.tabs.iter().position(|t| t.dirty && t.format != DocFormat::Home && t.path.is_none()) {
+            // Point the user at the first unsaved scratch doc.
+            self.status = format!("Save \"{}\" first — it has no file yet", self.tabs[ix].title).into();
+            self.prompt_save_as(ix, cx);
+            return false;
+        }
+        if self.tabs.iter().any(|t| t.dirty && t.format != DocFormat::Home) {
+            let n = self.tabs.iter().filter(|t| t.dirty && t.format != DocFormat::Home).count();
+            self.confirm = Some(ConfirmState {
+                title: "Unsaved changes".into(),
+                message: format!("{n} file(s) have unsaved changes. Save them first?"),
+                action: make_action(),
+                destructive: false,
+            });
+            cx.notify();
+            return false;
+        }
+        true
+    }
+
+    fn apply_confirm(&mut self, save_first: bool, cx: &mut Context<Self>) {
+        let Some(state) = self.confirm.take() else { return };
+        if state.destructive {
+            if save_first {
+                if let ConfirmAction::DeletePaths(paths) = state.action {
+                    self.delete_paths(paths, cx);
+                }
+            } else {
+                self.status = "Cancelled".into();
+                cx.notify();
+            }
+            return;
+        }
+        if save_first {
+            for ix in 0..self.tabs.len() {
+                if self.tabs[ix].dirty && self.tabs[ix].path.is_some() {
+                    self.save_tab(ix, cx);
+                }
+            }
+        }
+        match state.action {
+            ConfirmAction::CloseTab(ix) => {
+                let still_dirty = self.tabs.get(ix).map(|t| t.dirty).unwrap_or(false);
+                if save_first && still_dirty {
+                    // A save failed or its Save As was cancelled: don't lose work.
+                    self.status = "Close cancelled — file is still unsaved".into();
+                    cx.notify();
+                } else {
+                    self.close_tab_force(ix, cx);
+                }
+            }
+            ConfirmAction::CloseProject => self.do_close_project(cx),
+            ConfirmAction::OpenProject(path) => self.do_open_project(path, cx),
+            ConfirmAction::DeletePaths(_) => {
+                // Handled in the destructive branch above; reaching here
+                // means it was already processed or cancelled.
+            }
+        }
+    }
+
+    /// Delete project files/folders (from a destructive confirm).
+    fn delete_paths(&mut self, rels: Vec<PathBuf>, cx: &mut Context<Self>) {
+        let Some(proj_root) = self.project.as_ref().map(|p| p.root.clone()) else {
+            return;
+        };
+        // Refuse while an affected tab has unsaved work.
+        for rel in &rels {
+            let abs = proj_root.join(rel);
+            for tab in &self.tabs {
+                if let Some(tp) = tab.path.as_ref() {
+                    let inside = tp == &abs || tp.starts_with(&abs);
+                    if inside && tab.dirty {
+                        self.status = format!(
+                            "Delete cancelled — \"{}\" has unsaved changes",
+                            tab.title
+                        )
+                        .into();
+                        cx.notify();
+                        return;
+                    }
+                }
+            }
+        }
+        // Close affected tabs, then delete.
+        let mut doomed: Vec<usize> = Vec::new();
+        for rel in &rels {
+            let abs = proj_root.join(rel);
+            for (ix, tab) in self.tabs.iter().enumerate() {
+                if let Some(tp) = tab.path.as_ref() {
+                    if tp == &abs || tp.starts_with(&abs) {
+                        doomed.push(ix);
+                    }
+                }
+            }
+        }
+        doomed.sort_unstable();
+        doomed.dedup();
+        for ix in doomed.into_iter().rev() {
+            if ix != 0 {
+                self.close_tab_force(ix, cx);
+            }
+        }
+        let mut ok = 0;
+        for rel in &rels {
+            let abs = proj_root.join(rel);
+            let res = if abs.is_dir() {
+                std::fs::remove_dir_all(&abs)
+            } else {
+                std::fs::remove_file(&abs)
+            };
+            if res.is_ok() {
+                ok += 1;
+                self.saved_json.remove(&abs);
+                if self.explorer_selected.as_ref() == Some(rel) {
+                    self.explorer_selected = None;
+                }
+            }
+        }
+        self.tree_cache = None;
+        self.refresh_library();
+        self.persist_session();
+        self.status = format!("Deleted {ok} item(s)").into();
+        cx.notify();
+    }
+
+    fn push_recent(&mut self, path: PathBuf) {
+        let mut recent = {
+            let s = project::load_session();
+            s.recent
+        };
+        recent.retain(|p| p != &path);
+        recent.insert(0, path);
+        recent.truncate(12);
+        let mut s = project::load_session();
+        s.recent = recent;
+        project::save_session(&s);
+    }
+
+    fn persist_session(&mut self) {
+        let tabs: Vec<PathBuf> = self.file_tabs().iter().map(|&i| self.tabs[i].path.clone().unwrap()).collect();
+        let active_path = self.tabs.get(self.active).and_then(|t| t.path.clone());
+        let active = active_path.as_ref().and_then(|p| tabs.iter().position(|q| q == p)).unwrap_or(0);
+        let recent = project::load_session().recent;
+        project::save_session(&Session {
+            project: self.project.as_ref().map(|p| p.root.clone()),
+            tabs,
+            active,
+            recent,
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Project & library
+    // ------------------------------------------------------------------
+
+    /// Rebuild the palette list and the resolving library.
+    fn refresh_library(&mut self) {
+        let lib = Library::load(self.project.as_ref(), &ics_dir());
+        self.library = lib.entries.iter().map(|e| e.def.clone()).collect();
+        self.ic_lib = lib;
+    }
+
+    fn refresh_ic_instances(&mut self, cx: &mut Context<Self>) {
+        // Sync the active canvas into its tab record, refresh everywhere.
+        self.store_active_tab();
+        for tab in self.tabs.iter_mut() {
+            if tab.format == DocFormat::Home {
+                continue;
+            }
+            if project::refresh_instances(&mut tab.circuit, &self.ic_lib) > 0 {
+                tab.dirty = true;
+            }
+        }
+        self.load_tab_state(self.active, cx);
+        self.refresh_library();
+    }
+
+    fn do_open_project(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        match Project::open(root.clone()) {
+            Ok(proj) => {
+                // Close all doc tabs (they were vetted by guard_dirty).
+                self.tabs.retain(|t| t.format == DocFormat::Home);
+                self.active = 0;
+                self.selected.clear();
+                self.marquee = None;
+                self.pending_from = None;
+                self.dragging = None;
+                self.panning_from = None;
+                self.context_menu = None;
+                self.prompt = None;
+                self.dialog = None;
+                self.clock_menu = None;
+                self.matrix_menu = None;
+                self.project = Some(proj);
+                self.watcher = project::FsWatcher::watch_project(&root).ok();
+                self.refresh_library();
+                // Open the first circuit, or offer a fresh scratch doc.
+                let first_lcr = self.project.as_ref().and_then(|p| {
+                    p.scan().files().filter(|e| e.kind == Some(DocKind::Circuit)).map(|e| p.root.join(&e.rel)).next()
+                });
+                if let Some(path) = first_lcr {
+                    self.open_path(path, cx);
+                } else {
+                    self.status = format!(
+                        "Project \"{}\" opened — no circuits yet, create one with File → New Circuit",
+                        self.project.as_ref().map(|p| p.meta.name.clone()).unwrap_or_default()
+                    )
+                    .into();
+                }
+                self.persist_session();
+                cx.notify();
+            }
+            Err(e) => {
+                self.status = e.into();
+                cx.notify();
+            }
+        }
+    }
+
+    fn do_close_project(&mut self, cx: &mut Context<Self>) {
+        self.tabs.retain(|t| t.format == DocFormat::Home);
+        self.active = 0;
+        self.project = None;
+        self.watcher = None;
+        self.circuit = Circuit::empty();
+        self.selected.clear();
+        self.pending_from = None;
+        self.pan = point(px(0.), px(0.));
+        self.zoom = 1.;
+        self.refresh_library();
+        self.persist_session();
+        self.status = "Project closed".into();
+        cx.notify();
+    }
+
+    fn do_new_project(&mut self, name: String, cx: &mut Context<Self>) {
+        let dir = project::projects_dir().join(&name);
+        match Project::create(dir.clone(), &name) {
+            Ok(_) => {
+                // Seed it with a starter circuit so it opens onto something.
+                let starter = dir.join("main.lcr");
+                let doc = project::CircuitDoc {
+                    id: uuid::Uuid::new_v4().to_string(),
+                    name: "main".into(),
+                    circuit: Circuit::empty(),
+                };
+                let _ = project::save_circuit_doc(&starter, &doc);
+                self.do_open_project(dir, cx);
+            }
+            Err(e) => {
+                self.status = e.into();
+                cx.notify();
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1161,6 +2664,1223 @@ impl LogixApp {
             }
         }
         None
+    }
+
+    // ------------------------------------------------------------------
+    // Menu bar, tabs, home, dialogs
+    // ------------------------------------------------------------------
+
+    const MENUS: [(&'static str, MenuId); 7] = [
+        ("File", MenuId::File),
+        ("Edit", MenuId::Edit),
+        ("View", MenuId::View),
+        ("Place", MenuId::Place),
+        ("Project", MenuId::Project),
+        ("Simulate", MenuId::Simulate),
+        ("Help", MenuId::Help),
+    ];
+
+    fn render_menubar(&mut self, cx: &mut Context<Self>) -> Div {
+        div()
+            .h(px(28.))
+            .flex()
+            .items_center()
+            .px_2()
+            .gap_1()
+            .bg(col(PANEL))
+            .border_b_1()
+            .border_color(col(BORDER))
+            .children(Self::MENUS.into_iter().map(|(label, id)| {
+                let open = self.open_menu == Some(id);
+                div()
+                    .id(("menu", id as usize))
+                    .px_2()
+                    .py(px(2.))
+                    .rounded_sm()
+                    .text_size(px(12.))
+                    .text_color(col(if open { ACCENT } else { TEXT }))
+                    .bg(if open { alpha(col(0xffffff), 0.08) } else { alpha(col(0xffffff), 0.) })
+                    .cursor_pointer()
+                    .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = if this.open_menu == Some(id) { None } else { Some(id) };
+                        cx.notify();
+                    }))
+            }))
+            .child(div().flex_1())
+            .child(
+                div()
+                    .child(self.project.as_ref().map(|p| p.meta.name.clone()).unwrap_or_else(|| "No project".to_string()))
+                    .text_size(px(11.))
+                    .text_color(alpha(col(DIM), 0.8)),
+            )
+    }
+
+    fn render_menu_dropdown(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let id = self.open_menu?;
+        let items = self.menu_items(id);
+        let mut menu = div()
+            .id("menu-dropdown")
+            .absolute()
+            .top(px(28.))
+            .left(px(8.))
+            .min_w(px(230.))
+            .flex()
+            .flex_col()
+            .py_1()
+            .rounded_md()
+            .bg(col(PANEL_2))
+            .border_1()
+            .border_color(col(BORDER))
+            .shadow_xl();
+        for (ix, item) in items.into_iter().enumerate() {
+            let action = item.action;
+            let enabled = item.enabled;
+            menu = menu.child(
+                div()
+                    .id(("menuitem", id as usize * 100 + ix))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py(px(4.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .text_color(col(if enabled { TEXT } else { DIM }))
+                    .hover(|s| {
+                        if enabled {
+                            s.bg(alpha(col(ACCENT), 0.15))
+                        } else {
+                            s
+                        }
+                    })
+                    .child(item.label)
+                    .when_some(item.hint, |row, hint| {
+                        row.child(div().flex_1()).child(
+                            div().child(hint).text_size(px(10.)).text_color(alpha(col(DIM), 0.7)),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        if enabled {
+                            this.do_menu_action(action, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        Some(menu.into_any_element())
+    }
+
+    fn menu_items(&self, id: MenuId) -> Vec<MenuItem> {
+        let no_home = !self.is_home();
+        let has_project = self.project.is_some();
+        let dirty_tabs = self.tabs.iter().any(|t| t.dirty && t.format != DocFormat::Home);
+        let recent = project::load_session().recent;
+        let mut items = Vec::new();
+        let it = |label: &str, hint: &str, enabled: bool, action: MenuAction| MenuItem {
+            label: label.into(),
+            hint: if hint.is_empty() { None } else { Some(hint.into()) },
+            enabled,
+            action,
+        };
+        match id {
+            MenuId::File => {
+                items.push(it("New Project…", "", true, MenuAction::NewProject));
+                items.push(it("New Circuit", "", true, MenuAction::NewCircuit));
+                items.push(it("New IC", "", true, MenuAction::NewIc));
+                items.push(it("Open File…", "Ctrl+O", true, MenuAction::OpenFile));
+                items.push(it("Open Project…", "", true, MenuAction::OpenProject));
+                for (i, path) in recent.iter().take(5).enumerate() {
+                    let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+                    items.push(it(&format!("  {name}"), "", true, MenuAction::OpenRecent(i)));
+                }
+                items.push(it("Save", "Ctrl+S", no_home, MenuAction::Save));
+                items.push(it("Save As…", "", no_home, MenuAction::SaveAs));
+                items.push(it("Save All", "", dirty_tabs, MenuAction::SaveAll));
+                items.push(it("Import Project (.lpr)…", "", true, MenuAction::ImportLpr));
+                items.push(it("Export Project as .lpr…", "", has_project, MenuAction::ExportLpr));
+                items.push(it("Close Tab", "Ctrl+W", self.active != 0, MenuAction::CloseTab));
+                items.push(it("Close Project", "", has_project, MenuAction::CloseProject));
+            }
+            MenuId::Edit => {
+                items.push(it("Delete", "Del", no_home, MenuAction::Delete));
+                items.push(it("Duplicate", "D", no_home, MenuAction::Duplicate));
+                items.push(it("Copy", "Ctrl+C", no_home, MenuAction::Copy));
+                items.push(it("Cut", "Ctrl+X", no_home, MenuAction::Cut));
+                items.push(it("Paste", "Ctrl+V", no_home, MenuAction::Paste));
+                items.push(it("Select All", "Ctrl+A", no_home, MenuAction::SelectAll));
+                items.push(it("Convert Selection to IC", "C", no_home, MenuAction::Convert));
+            }
+            MenuId::View => {
+                items.push(it("Zoom In", "+", no_home, MenuAction::ZoomIn));
+                items.push(it("Zoom Out", "-", no_home, MenuAction::ZoomOut));
+                items.push(it("Zoom 1:1", "", no_home, MenuAction::Zoom11));
+                items.push(it("Fit Circuit", "F", no_home, MenuAction::Fit));
+                items.push(it(if self.show_grid { "✓ Grid" } else { "Grid" }, "", true, MenuAction::ToggleGrid));
+            }
+            MenuId::Place => {
+                for (i, k) in ALL_KINDS.iter().enumerate() {
+                    items.push(it(k.name(), "", no_home, MenuAction::PlaceKind(i)));
+                }
+            }
+            MenuId::Project => {
+                items.push(it("New Project…", "", true, MenuAction::NewProject));
+                items.push(it("Open Project…", "", true, MenuAction::OpenProject));
+                items.push(it("Refresh Libraries", "", true, MenuAction::RefreshLibraries));
+                items.push(it("Save All", "", dirty_tabs, MenuAction::SaveAll));
+                items.push(it("Close Project", "", has_project, MenuAction::CloseProject));
+            }
+            MenuId::Simulate => {
+                items.push(it(if self.running { "Pause" } else { "Run" }, "Space", true, MenuAction::ToggleRun));
+                items.push(it("Tick Speed", "T", true, MenuAction::CycleSpeed));
+                items.push(it(if self.instant { "✓ NO LAG mode" } else { "NO LAG mode" }, "", true, MenuAction::ToggleInstant));
+                items.push(it("Load Demo Circuit", "Ctrl+D", no_home, MenuAction::LoadDemo));
+                items.push(it("Clear Canvas", "", no_home, MenuAction::Clear));
+            }
+            MenuId::Help => {
+                items.push(it("Keyboard Shortcuts", "", true, MenuAction::Shortcuts));
+                items.push(it("About Logix", "", true, MenuAction::About));
+            }
+        }
+        let _ = (dirty_tabs, recent);
+        items
+    }
+
+    fn do_menu_action(&mut self, action: MenuAction, cx: &mut Context<Self>) {
+        match action {
+            MenuAction::LoadDemo => self.do_load_demo(cx),
+            MenuAction::Clear => self.do_clear(cx),
+            MenuAction::NewProject => {
+                self.prompt = Some(TextPrompt {
+                    title: "New Project".into(),
+                    label: "PROJECT NAME".into(),
+                    value: String::new(),
+                    action: PromptAction::NewProject,
+                });
+                cx.notify();
+            }
+            MenuAction::NewCircuit => {
+                if let Some(proj) = self.project.clone() {
+                    self.prompt = Some(TextPrompt {
+                        title: "New Circuit".into(),
+                        label: "CIRCUIT NAME (.lcr)".into(),
+                        value: "untitled".into(),
+                        action: PromptAction::NewCircuitIn(proj.root),
+                    });
+                    cx.notify();
+                } else {
+                    self.store_active_tab();
+                    self.tabs.push(DocTab::scratch("Untitled", Circuit::empty()));
+                    self.active = self.tabs.len() - 1;
+                    self.load_tab_state(self.active, cx);
+                    self.persist_session();
+                }
+            }
+            MenuAction::NewIc => {
+                if let Some(proj) = self.project.clone() {
+                    self.prompt = Some(TextPrompt {
+                        title: "New IC".into(),
+                        label: "IC NAME (.lic)".into(),
+                        value: "untitled".into(),
+                        action: PromptAction::NewIcIn(proj.root),
+                    });
+                    cx.notify();
+                } else {
+                    self.status = "Open or create a project first — blank ICs live in projects (or select parts and press C to convert)".into();
+                    cx.notify();
+                }
+            }
+            MenuAction::OpenFile => self.do_load(cx),
+            MenuAction::OpenProject => self.pick_project_folder(cx),
+            MenuAction::OpenRecent(i) => {
+                if let Some(path) = project::load_session().recent.into_iter().nth(i) {
+                    if path.exists() {
+                        self.open_path(path, cx);
+                    } else {
+                        self.status = "File no longer exists".into();
+                        cx.notify();
+                    }
+                }
+            }
+            MenuAction::Save => {
+                self.save_active_tab(cx);
+            }
+            MenuAction::SaveAs => {
+                let ix = self.active;
+                self.prompt_save_as(ix, cx);
+            }
+            MenuAction::SaveAll => self.save_all_tabs(cx),
+            MenuAction::ImportLpr => self.pick_import_lpr(cx),
+            MenuAction::ExportLpr => self.pick_export_lpr(cx),
+            MenuAction::CloseTab => self.close_tab(self.active, cx),
+            MenuAction::CloseProject => {
+                if self.guard_dirty(|| ConfirmAction::CloseProject, cx) {
+                    self.do_close_project(cx);
+                }
+            }
+            MenuAction::Delete => self.delete_selected_now(cx),
+            MenuAction::Duplicate => self.duplicate_selected_now(cx),
+            MenuAction::Copy => self.do_copy(cx),
+            MenuAction::Cut => self.do_cut(cx),
+            MenuAction::Paste => self.do_paste(cx),
+            MenuAction::SelectAll => self.select_all(cx),
+            MenuAction::Convert => {
+                self.open_convert_dialog(cx);
+            }
+            MenuAction::ZoomIn => self.zoom_at(1.25, None, cx),
+            MenuAction::ZoomOut => self.zoom_at(1. / 1.25, None, cx),
+            MenuAction::Zoom11 => {
+                self.zoom = 1.;
+                self.pan = point(px(0.), px(0.));
+                self.status = "Zoom reset".into();
+                cx.notify();
+            }
+            MenuAction::Fit => self.fit_view(cx),
+            MenuAction::ToggleGrid => {
+                self.show_grid = !self.show_grid;
+                cx.notify();
+            }
+            MenuAction::ToggleRun => self.do_toggle_run(cx),
+            MenuAction::CycleSpeed => self.do_cycle_speed(cx),
+            MenuAction::ToggleInstant => {
+                self.instant = !self.instant;
+                self.status = if self.instant {
+                    "NO LAG: gates settle instantly (feedback loops freeze)".into()
+                } else {
+                    "DELAYED: one gate delay per tick".into()
+                };
+                self.settle_now(cx);
+            }
+            MenuAction::LoadDemo => self.do_load_demo(cx),
+            MenuAction::Clear => self.do_clear(cx),
+            MenuAction::PlaceKind(i) => {
+                if let Some(&k) = ALL_KINDS.get(i) {
+                    self.add_component(k, cx);
+                }
+            }
+            MenuAction::RefreshLibraries => {
+                self.refresh_library();
+                self.status = format!("Libraries refreshed — {} ICs", self.library.len()).into();
+                cx.notify();
+            }
+            MenuAction::About => {
+                self.status = "LOGIX — logic gate playground (workspace build)".into();
+                cx.notify();
+            }
+            MenuAction::Shortcuts => {
+                self.status = "Space run · Del delete · D duplicate · C convert · Ctrl+S save · Ctrl+W close tab · T speed · F fit · right-drag pan · left-drag select".into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Delete via menu or action (shared body).
+    fn delete_selected_now(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() || self.selected.is_empty() {
+            return;
+        }
+        let ids: Vec<CompId> = self.selected.iter().copied().collect();
+        for id in ids {
+            self.remove_component_nosel(id, cx);
+        }
+        self.selected.clear();
+        self.status = "Deleted".into();
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    /// Remove without touching the selection set (multi-delete bookkeeping
+    /// is done by the caller).
+    fn remove_component_nosel(&mut self, id: CompId, cx: &mut Context<Self>) {
+        self.circuit.remove_comp(id);
+        if self.pending_from.map(|p| p.comp) == Some(id) {
+            self.pending_from = None;
+        }
+        cx.notify();
+    }
+
+    /// Duplicate via menu or action (shared body).
+    /// Duplicate via menu or action (shared body). Duplicates the whole
+    /// selection at once, preserving internal wires.
+    fn duplicate_selected_now(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() || self.selected.is_empty() {
+            return;
+        }
+        let payload = self.circuit.copy_selection(&self.selected);
+        if payload.components.is_empty() {
+            return;
+        }
+        let new_ids = self.circuit.paste_payload(&payload, 32., 32.);
+        self.selected = new_ids.into_iter().collect();
+        self.mark_dirty();
+        self.status = format!("Duplicated {} component(s)", payload.components.len()).into();
+        self.settle_now(cx);
+    }
+
+    /// Open a project, asking about unsaved work first.
+    fn open_project_guarded(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        if Project::open(path.clone()).is_err() {
+            self.status = format!("Not a Logix project (no project.json): {}", path.display()).into();
+            cx.notify();
+            return;
+        }
+        if self.guard_dirty(|| ConfirmAction::OpenProject(path.clone()), cx) {
+            self.do_open_project(path, cx);
+        }
+    }
+
+    /// Native folder picker for opening a project.
+    fn pick_project_folder(&mut self, cx: &mut Context<Self>) {
+        self.status = "Choose a project folder…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let rx = cx.update(|cx| {
+                cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: false,
+                    directories: true,
+                    multiple: false,
+                    prompt: Some("Open Logix Project".into()),
+                })
+            });
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |a, cx| match picked {
+                Some(path) => a.open_project_guarded(path, cx),
+                None => {
+                    a.status = "Open cancelled".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Native file picker for importing a `.lpr` archive.
+    fn pick_import_lpr(&mut self, cx: &mut Context<Self>) {
+        self.status = "Choose a .lpr file…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let rx = cx.update(|cx| {
+                cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Import Logix Project".into()),
+                })
+            });
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |a, cx| match picked {
+                Some(path) => {
+                    let dir = project::projects_dir();
+                    match project::import_project(&path, &dir) {
+                        Ok(proj) => {
+                            a.status = format!("Imported project \"{}\"", proj.meta.name).into();
+                            let root = proj.root.clone();
+                            drop(proj);
+                            a.open_project_guarded(root, cx);
+                        }
+                        Err(e) => {
+                            a.status = format!("Import failed: {e}").into();
+                            cx.notify();
+                        }
+                    }
+                }
+                None => {
+                    a.status = "Import cancelled".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Native save dialog for exporting the open project as `.lpr`.
+    fn pick_export_lpr(&mut self, cx: &mut Context<Self>) {
+        let Some(proj) = self.project.clone() else {
+            self.status = "No project open".into();
+            cx.notify();
+            return;
+        };
+        let default_name = format!("{}.{}", proj.meta.name, project::PROJECT_EXPORT_EXT);
+        self.status = "Choose where to save…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            use std::path::Path;
+            let rx = cx.update(|cx| cx.prompt_for_new_path(Path::new(""), Some(default_name.as_str())));
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(p))) => Some(p),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |a, cx| match picked {
+                Some(mut path) => {
+                    if path.extension().is_none() {
+                        path.set_extension(project::PROJECT_EXPORT_EXT);
+                    }
+                    match project::export_project(&proj, &path) {
+                        Ok(()) => {
+                            a.status = format!("Exported to {}", path.display()).into();
+                        }
+                        Err(e) => {
+                            a.status = format!("Export failed: {e}").into();
+                        }
+                    }
+                    cx.notify();
+                }
+                None => {
+                    a.status = "Export cancelled".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Open the right-click context menu for a window position.
+    fn open_context_menu(&mut self, window_pos: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some(c) = self.to_canvas(window_pos) else {
+            return;
+        };
+        // Pick the most specific target: component body, then wire, then canvas.
+        // (Right-clicking a pin opens its component's menu.)
+        let target = if let Some(id) = self.comp_at(c) {
+            CtxTarget::Component(id)
+        } else if let Some(ix) = self.find_wire_at(c) {
+            CtxTarget::Wire(ix)
+        } else {
+            CtxTarget::Canvas
+        };
+        self.context_menu = Some(ContextMenu { pos: window_pos, target });
+        cx.notify();
+    }
+
+    fn render_context_menu(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let menu = self.context_menu?;
+        let items = self.context_menu_items(menu.target);
+        let mut dropdown = div()
+            .id("ctx-menu")
+            .absolute()
+            .left(menu.pos.x)
+            .top(menu.pos.y)
+            .min_w(px(200.))
+            .flex()
+            .flex_col()
+            .py_1()
+            .rounded_md()
+            .bg(col(PANEL_2))
+            .border_1()
+            .border_color(col(BORDER))
+            .shadow_xl();
+        for (ix, (label, enabled, action)) in items.into_iter().enumerate() {
+            dropdown = dropdown.child(
+                div()
+                    .id(("ctxitem", ix))
+                    .px_3()
+                    .py(px(4.))
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .text_color(col(if enabled { TEXT } else { DIM }))
+                    .hover(|s| {
+                        if enabled {
+                            s.bg(alpha(col(ACCENT), 0.15))
+                        } else {
+                            s
+                        }
+                    })
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.context_menu = None;
+                        if enabled {
+                            action(this, cx);
+                        } else {
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+        Some(dropdown.into_any_element())
+    }
+
+    /// (label, enabled, action) rows for a context menu target.
+    fn context_menu_items(&self, target: CtxTarget) -> Vec<(String, bool, CtxAction)> {
+        let conv_ok = self.convert_plan().is_ok();
+        let paste_ok = self.clipboard.as_ref().map(|p| !p.components.is_empty()).unwrap_or(false);
+        let sel_n = self.selected.len();
+        match target {
+            CtxTarget::Canvas => vec![
+                ("Paste".into(), paste_ok, Self::do_paste as CtxAction),
+                ("Select All".into(), true, Self::select_all_ctx as CtxAction),
+            ],
+            CtxTarget::Component(id) => {
+                let kind = self.circuit.components.get(&id).map(|c| c.kind);
+                let is_input = kind == Some(Kind::Input);
+                let is_clock = kind == Some(Kind::Clock);
+                let is_matrix = kind == Some(Kind::Matrix);
+                let is_ic = kind == Some(Kind::Ic);
+                vec![
+                    ("Toggle Input".into(), is_input, Self::toggle_comp_ctx as CtxAction),
+                    ("Clock Speed…".into(), is_clock, Self::clock_speed_ctx as CtxAction),
+                    ("Matrix Size…".into(), is_matrix, Self::matrix_size_ctx as CtxAction),
+                    ("Open IC Source".into(), is_ic, Self::open_ic_ctx as CtxAction),
+                    (
+                        "Convert Selection to IC".into(),
+                        conv_ok && sel_n > 0,
+                        Self::convert_ctx as CtxAction,
+                    ),
+                    ("Copy".into(), sel_n > 0, Self::do_copy as CtxAction),
+                    ("Cut".into(), sel_n > 0, Self::do_cut as CtxAction),
+                    ("Duplicate".into(), sel_n > 0, Self::duplicate_ctx as CtxAction),
+                    ("Delete".into(), sel_n > 0, Self::delete_ctx as CtxAction),
+                ]
+            }
+            CtxTarget::Wire(_) => vec![("Delete Wire".into(), true, Self::delete_wire_ctx as CtxAction)],
+        }
+    }
+
+    // Context-menu action shims (plain fns so they fit in the item table).
+    fn select_all_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        this.select_all(cx);
+    }
+    fn toggle_comp_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Component(id) = this.context_menu_target() {
+            if this.circuit.components.get(&id).map(|c| c.kind) == Some(Kind::Input) {
+                this.circuit.toggle_input(id);
+                this.mark_dirty();
+                this.settle_now(cx);
+            }
+        }
+        cx.notify();
+    }
+    fn clock_speed_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Component(id) = this.context_menu_target() {
+            this.open_clock_menu(id, cx);
+        }
+    }
+    fn matrix_size_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Component(id) = this.context_menu_target() {
+            this.open_matrix_menu(id, cx);
+        }
+    }
+    fn open_ic_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Component(id) = this.context_menu_target() {
+            this.open_ic_source(id, cx);
+        } else {
+            cx.notify();
+        }
+    }
+    fn convert_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        this.open_convert_dialog(cx);
+    }
+    fn duplicate_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        this.duplicate_selected_now(cx);
+    }
+    fn delete_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        this.delete_selected_now(cx);
+    }
+    fn delete_wire_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Wire(ix) = this.context_menu_target() {
+            if ix < this.circuit.wires.len() {
+                this.circuit.wires.remove(ix);
+                this.mark_dirty();
+                this.status = "Wire removed".into();
+            }
+        }
+        cx.notify();
+    }
+
+    fn context_menu_target(&self) -> CtxTarget {
+        self.context_menu.map(|m| m.target).unwrap_or(CtxTarget::Canvas)
+    }
+
+    /// Position a popup menu at the stored context-menu anchor, if any.
+    /// (Clock/matrix size popups still anchor at the mouse via their own
+    /// right-click path; from the context menu we centre them instead.)
+    fn open_matrix_menu(&mut self, id: CompId, cx: &mut Context<Self>) {
+        let pos = self.context_menu.map(|m| m.pos).unwrap_or(point(px(400.), px(300.)));
+        self.matrix_menu = Some(MatrixMenu { id, pos, typed: String::new() });
+        self.status = "Set the matrix size — Enter applies".into();
+        cx.notify();
+    }
+
+    /// Open the clock speed popup for a component (context menu entry point).
+    fn open_clock_menu(&mut self, id: CompId, cx: &mut Context<Self>) {
+        let pos = self.context_menu.map(|m| m.pos).unwrap_or(point(px(400.), px(300.)));
+        self.clock_menu = Some(ClockMenu { id, pos, typed: String::new() });
+        self.status = "Set the clock speed — Enter applies".into();
+        cx.notify();
+    }
+
+    /// Open the `.lic` source of an IC instance, if resolvable.
+    fn open_ic_source(&mut self, id: CompId, cx: &mut Context<Self>) {
+        let source = self.circuit.components.get(&id).and_then(|c| c.ic_source.clone());
+        let embedded_id = self.circuit.components.get(&id).and_then(|c| c.ic.as_ref().map(|d| d.id.clone()));
+        // Prefer an already-open tab for the same IC.
+        if let Some(doc_id) = source.as_ref().map(|s| s.id.clone()).or(embedded_id.clone()) {
+            if let Some(ix) = self.tabs.iter().position(|t| t.format == DocFormat::Ic && t.doc_id == doc_id) {
+                self.switch_tab(ix, cx);
+                return;
+            }
+        }
+        if let Some(path) = source
+            .as_ref()
+            .and_then(|s| self.ic_lib.resolve(s))
+            .and_then(|e| e.path.clone())
+        {
+            self.open_path(path, cx);
+            return;
+        }
+        if let Some(name) = embedded_id {
+            // Fall back to the embedded snapshot from the library.
+            if let Some(entry) = self.ic_lib.entries.iter().find(|e| e.def.name == name).cloned() {
+                if let Some(path) = entry.path {
+                    self.open_path(path, cx);
+                    return;
+                }
+            }
+        }
+        self.status = "IC source not found in any library".into();
+        cx.notify();
+    }
+
+    fn render_tabrow(&mut self, cx: &mut Context<Self>) -> Div {
+        div()
+            .h(px(32.))
+            .flex()
+            .items_center()
+            .gap_1()
+            .px_2()
+            .bg(col(PANEL))
+            .border_b_1()
+            .border_color(col(BORDER))
+            .children({
+                let conflicts = &self.conflict_tabs;
+                self.tabs.iter().enumerate().map(|(ix, t)| {
+                    let active = ix == self.active;
+                    let mut label = if t.dirty && t.format != DocFormat::Home {
+                        format!("● {}", t.title)
+                    } else {
+                        t.title.clone()
+                    };
+                    if conflicts.contains(&ix) {
+                        label.push_str(" !");
+                    }
+                div()
+                    .id(("tab", ix))
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .py(px(3.))
+                    .rounded_sm()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .text_color(col(if active { TEXT } else { DIM }))
+                    .bg(if active {
+                        col(PANEL_2)
+                    } else {
+                        alpha(col(0xffffff), 0.03)
+                    })
+                    .hover(|s| s.bg(alpha(col(0xffffff), 0.08)))
+                    .child(label)
+                    .when(ix != 0, |row| {
+                        row.child(
+                            div()
+                                .id(("tabx", ix))
+                                .child("×")
+                                .text_size(px(13.))
+                                .text_color(alpha(col(DIM), 0.9))
+                                .cursor_pointer()
+                                .hover(|s| s.text_color(col(DANGER)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.open_menu = None;
+                                    this.close_tab(ix, cx);
+                                    cx.stop_propagation();
+                                })),
+                        )
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_menu = None;
+                        this.switch_tab(ix, cx);
+                    }))
+                })
+            })
+    }
+
+    fn refresh_home_cache(&mut self) {
+        let stale = self.home_cache_at.elapsed().as_secs() >= 2;
+        if !stale && self.home_cache_init {
+            return;
+        }
+        self.home_cache_init = true;
+        self.home_cache_at = std::time::Instant::now();
+        self.home_cache_projects = project::list_projects();
+        self.home_cache_recent = project::load_session().recent;
+    }
+
+    fn render_home(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        self.refresh_home_cache();
+        let projects = self.home_cache_projects.clone();
+        let recent = self.home_cache_recent.clone();
+        let has_project = self.project.is_some();
+        let project_name = self.project.as_ref().map(|p| p.meta.name.clone()).unwrap_or_default();
+        let project_empty = self
+            .project
+            .as_ref()
+            .map(|p| !p.scan().files().any(|e| e.kind == Some(DocKind::Circuit)))
+            .unwrap_or(true);
+
+        let mut left = div().flex().flex_col().gap_2().p_3().w(px(300.)).min_w(px(260.));
+        left = left
+            .child(
+                div()
+                    .child("PROJECTS")
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(col(ACCENT)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .gap_1()
+                    .child(self.tool_button("home-new-proj", "New", ButtonStyle::Primary, cx, |this, cx| {
+                        this.prompt = Some(TextPrompt {
+                            title: "New Project".into(),
+                            label: "PROJECT NAME".into(),
+                            value: String::new(),
+                            action: PromptAction::NewProject,
+                        });
+                        cx.notify();
+                    }))
+                    .child(self.tool_button("home-open-proj", "Open…", ButtonStyle::Default, cx, |this, cx| {
+                        this.pick_project_folder(cx);
+                    })),
+            );
+        if projects.is_empty() {
+            left = left.child(
+                div()
+                    .child("No projects yet — create one to get started.")
+                    .text_size(px(11.))
+                    .text_color(alpha(col(DIM), 0.8)),
+            );
+        }
+        for (i, proj) in projects.iter().enumerate() {
+            let root = proj.root.clone();
+            let name = proj.meta.name.clone();
+            let is_open = self.project.as_ref().map(|p| p.root == root).unwrap_or(false);
+            left = left.child(
+                div()
+                    .id(("home-proj", i))
+                    .flex()
+                    .flex_col()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if is_open { alpha(col(ACCENT), 0.12) } else { alpha(col(0xffffff), 0.03) })
+                    .hover(|s| s.bg(alpha(col(0xffffff), 0.08)))
+                    .child(
+                        div()
+                            .child(if is_open { format!("{name}  ●") } else { name })
+                            .text_size(px(12.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(col(TEXT)),
+                    )
+                    .child(
+                        div()
+                            .child(root.to_string_lossy().to_string())
+                            .text_size(px(9.))
+                            .text_color(alpha(col(DIM), 0.7)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.open_project_guarded(root.clone(), cx);
+                    })),
+            );
+        }
+
+        let mut mid = div().id("home-mid").flex().flex_col().flex_1().gap_2().p_3().overflow_y_scroll();
+        mid = mid.child(
+            div()
+                .child(if has_project {
+                    format!("Project: {project_name}")
+                } else {
+                    "LOGIX workspace".to_string()
+                })
+                .text_size(px(18.))
+                .font_weight(FontWeight::BLACK)
+                .text_color(col(TEXT)),
+        );
+        if has_project && project_empty {
+            mid = mid.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_md()
+                    .bg(col(PANEL_2))
+                    .border_1()
+                    .border_color(col(BORDER))
+                    .child(
+                        div()
+                            .child("This project has no circuits yet.")
+                            .text_size(px(13.))
+                            .text_color(col(TEXT)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .child(self.tool_button("home-empty-new", "New Circuit", ButtonStyle::Primary, cx, |this, cx| {
+                                if let Some(proj) = this.project.clone() {
+                                    this.prompt = Some(TextPrompt {
+                                        title: "New Circuit".into(),
+                                        label: "CIRCUIT NAME (.lcr)".into(),
+                                        value: "untitled".into(),
+                                        action: PromptAction::NewCircuitIn(proj.root),
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(self.tool_button("home-empty-open", "Open File…", ButtonStyle::Default, cx, |this, cx| {
+                                this.do_load(cx);
+                            })),
+                    ),
+            );
+        }
+        mid = mid
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_2()
+                    .child(self.tool_button("home-scratch", "New Scratch Circuit", ButtonStyle::Default, cx, |this, cx| {
+                        this.store_active_tab();
+                        this.tabs.push(DocTab::scratch("Untitled", Circuit::empty()));
+                        this.active = this.tabs.len() - 1;
+                        this.load_tab_state(this.active, cx);
+                        this.persist_session();
+                    }))
+                    .child(self.tool_button("home-import", "Import .lpr…", ButtonStyle::Default, cx, |this, cx| {
+                        this.pick_import_lpr(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .child("RECENT FILES")
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(col(ACCENT)),
+            );
+        if recent.is_empty() {
+            mid = mid.child(
+                div()
+                    .child("Nothing opened yet.")
+                    .text_size(px(11.))
+                    .text_color(alpha(col(DIM), 0.8)),
+            );
+        }
+        for (i, path) in recent.iter().enumerate() {
+            let p = path.clone();
+            let name = p.file_name().and_then(|s| s.to_str()).unwrap_or("?").to_string();
+            mid = mid.child(
+                div()
+                    .id(("home-recent", i))
+                    .flex()
+                    .flex_col()
+                    .px_2()
+                    .py_1()
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
+                    .child(div().child(name).text_size(px(12.)).text_color(col(TEXT)))
+                    .child(
+                        div()
+                            .child(p.to_string_lossy().to_string())
+                            .text_size(px(9.))
+                            .text_color(alpha(col(DIM), 0.7)),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if p.exists() {
+                            this.open_path(p.clone(), cx);
+                        } else {
+                            this.status = "File no longer exists".into();
+                            cx.notify();
+                        }
+                    })),
+            );
+        }
+
+        div()
+            .flex()
+            .flex_1()
+            .min_h_0()
+            .child(left)
+            .child(mid)
+            .into_any_element()
+    }
+
+    fn render_confirm(&self, state: &ConfirmState, _cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .bg(alpha(col(0x000000), 0.6))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("confirm-dialog")
+                    .w(px(380.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(col(PANEL_2))
+                    .border_1()
+                    .border_color(col(BORDER))
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .child(state.title.clone())
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(col(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .child(state.message.clone())
+                            .text_size(px(12.))
+                            .text_color(col(TEXT)),
+                    )
+                    .child(
+                        div()
+                            .child(if state.destructive {
+                                "[Enter] Delete · [Esc] Cancel"
+                            } else {
+                                "[Enter] Save & Continue · [D] Don't Save · [Esc] Cancel"
+                            })
+                            .text_size(px(10.))
+                            .text_color(alpha(col(DIM), 0.6)),
+                    ),
+            )
+    }
+
+    fn render_prompt(&self, prompt: &TextPrompt, _cx: &mut Context<Self>) -> Div {
+        div()
+            .absolute()
+            .inset_0()
+            .bg(alpha(col(0x000000), 0.6))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("text-prompt")
+                    .w(px(380.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(col(PANEL_2))
+                    .border_1()
+                    .border_color(col(BORDER))
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .child(prompt.title.clone())
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(col(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .child(prompt.label.clone())
+                            .text_size(px(9.))
+                            .text_color(alpha(col(DIM), 0.9)),
+                    )
+                    .child(
+                        div()
+                            .id("prompt-field")
+                            .px_2()
+                            .py(px(4.))
+                            .rounded_sm()
+                            .bg(col(0x0d1117))
+                            .border_1()
+                            .border_color(col(ACCENT))
+                            .child(
+                                div()
+                                    .child(format!("{}▏", prompt.value))
+                                    .text_size(px(12.5))
+                                    .text_color(col(TEXT)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .child("[Enter] OK · [Esc] Cancel")
+                            .text_size(px(10.))
+                            .text_color(alpha(col(DIM), 0.6)),
+                    ),
+            )
+    }
+
+    fn apply_prompt(&mut self, ok: bool, cx: &mut Context<Self>) {
+        let Some(prompt) = self.prompt.take() else { return };
+        if !ok {
+            self.status = "Cancelled".into();
+            cx.notify();
+            return;
+        }
+        match prompt.action {
+            PromptAction::NewProject => match project::validate_project_name(&prompt.value) {
+                Ok(name) => {
+                    let dir = project::projects_dir().join(&name);
+                    self.do_new_project(name, cx);
+                    let _ = dir;
+                }
+                Err(e) => {
+                    self.prompt = Some(prompt);
+                    self.status = e.into();
+                    cx.notify();
+                }
+            },
+            PromptAction::NewCircuitIn(ref dir) => match project::validate_doc_name(&prompt.value) {
+                Ok(stem) => {
+                    let path = project::unique_doc_path(dir, &stem, project::CIRCUIT_EXT);
+                    let doc = project::CircuitDoc {
+                        id: uuid::Uuid::new_v4().to_string(),
+                        name: stem,
+                        circuit: Circuit::empty(),
+                    };
+                    match project::save_circuit_doc(&path, &doc) {
+                        Ok(()) => {
+                            self.refresh_library();
+                            self.open_path(path, cx);
+                        }
+                        Err(e) => {
+                            self.status = format!("Couldn't create circuit: {e}").into();
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.prompt = Some(prompt);
+                    self.status = e.into();
+                    cx.notify();
+                }
+            },
+            PromptAction::NewIcIn(ref dir) => match project::validate_doc_name(&prompt.value) {
+                Ok(stem) => {
+                    let path = project::unique_doc_path(dir, &stem, project::IC_EXT);
+                    let id = uuid::Uuid::new_v4().to_string();
+                    let def = IcDef {
+                        id: id.clone(),
+                        name: stem.clone(),
+                        description: String::new(),
+                        input_ids: Vec::new(),
+                        output_ids: Vec::new(),
+                        input_labels: Vec::new(),
+                        output_labels: Vec::new(),
+                        inner: Box::new(Circuit::empty()),
+                    };
+                    let doc = project::IcDoc { id, name: stem, description: String::new(), def };
+                    match project::save_ic_doc(&path, &doc) {
+                        Ok(()) => {
+                            self.refresh_library();
+                            self.open_path(path, cx);
+                        }
+                        Err(e) => {
+                            self.status = format!("Couldn't create IC: {e}").into();
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.prompt = Some(prompt);
+                    self.status = e.into();
+                    cx.notify();
+                }
+            },
+            PromptAction::NewFolderIn(ref dir) => match project::validate_doc_name(&prompt.value) {
+                Ok(stem) => {
+                    let path = dir.join(&stem);
+                    match std::fs::create_dir_all(&path) {
+                        Ok(()) => {
+                            self.tree_cache = None;
+                            self.explorer_selected = Some(
+                                path.strip_prefix(&self.project.as_ref().map(|p| p.root.clone()).unwrap_or_default())
+                                    .unwrap_or(&path)
+                                    .to_path_buf(),
+                            );
+                            self.status = format!("Created folder {}", stem).into();
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            self.prompt = Some(prompt);
+                            self.status = format!("Couldn't create folder: {e}").into();
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.prompt = Some(prompt);
+                    self.status = e.into();
+                    cx.notify();
+                }
+            },
+            PromptAction::RenameFile { ref from } => match project::validate_doc_name(&prompt.value) {
+                Ok(stem) => {
+                    let ext = from.extension().and_then(|e| e.to_str()).unwrap_or("").to_string();
+                    let mut to: PathBuf = from.to_path_buf();
+                    to.set_file_name(format!("{stem}.{ext}"));
+                    match std::fs::rename(from.as_path(), to.as_path()) {
+                        Ok(()) => {
+                            if let Some(bytes) = self.saved_json.remove(from.as_path()) {
+                                self.saved_json.insert(to.clone(), bytes);
+                            }
+                            for tab in self.tabs.iter_mut() {
+                                if tab.path.as_deref() == Some(from.as_path()) {
+                                    tab.path = Some(to.clone());
+                                    tab.title = stem.clone();
+                                }
+                            }
+                            self.tree_cache = None;
+                            self.refresh_library();
+                            self.persist_session();
+                            self.status = format!("Renamed to {stem}.{ext}").into();
+                            cx.notify();
+                        }
+                        Err(e) => {
+                            self.prompt = Some(prompt);
+                            self.status = format!("Couldn't rename: {e}").into();
+                            cx.notify();
+                        }
+                    }
+                }
+                Err(e) => {
+                    self.prompt = Some(prompt);
+                    self.status = e.into();
+                    cx.notify();
+                }
+            },
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1304,9 +4024,11 @@ impl LogixApp {
                 this.do_clear(cx);
             }))
             .child(div().w_2())
-            .child(self.tool_button("btn-make-ic", "MAKE IC", ButtonStyle::Primary, cx, |this, cx| {
-                this.open_compile_dialog(cx);
-            }))
+            .when(!self.selected.is_empty() && !self.is_home(), |bar| {
+                bar.child(self.tool_button("btn-convert", "CONVERT TO IC", ButtonStyle::Primary, cx, |this, cx| {
+                    this.open_convert_dialog(cx);
+                }))
+            })
             .child(div().w_2())
             .child(self.tool_button("btn-save", "SAVE", ButtonStyle::Default, cx, |this, cx| {
                 this.do_save(cx);
@@ -1316,15 +4038,310 @@ impl LogixApp {
             }))
     }
 
-    fn render_palette(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
-        div()
-            .id("palette")
-            .w(px(PALETTE_W))
+    fn render_rail(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rail = div()
+            .flex()
+            .flex_row()
             .h_full()
-            .flex_shrink()
+            .flex_shrink_0()
             .bg(col(PANEL))
             .border_r_1()
-            .border_color(col(BORDER))
+            .border_color(col(BORDER));
+        let mut icons = div().flex().flex_col().gap_1().p_1().items_center();
+        for (id, label, tab) in [
+            ("rail-explorer", "FILES", RailTab::Explorer),
+            ("rail-parts", "PARTS", RailTab::Components),
+            ("rail-ics", "ICS", RailTab::Ics),
+        ] {
+            let active = self.rail == tab;
+            icons = icons.child(
+                div()
+                    .id(id)
+                    .px_1()
+                    .py(px(6.))
+                    .rounded_sm()
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .cursor_pointer()
+                    .text_color(col(if active { ACCENT } else { DIM }))
+                    .bg(if active { alpha(col(ACCENT), 0.14) } else { alpha(col(0xffffff), 0.) })
+                    .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
+                    .child(label)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.rail = tab;
+                        this.rail_collapsed = false;
+                        this.search_focus = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        icons = icons.child(div().flex_1()).child(
+            div()
+                .id("rail-collapse")
+                .px_1()
+                .py(px(4.))
+                .rounded_sm()
+                .text_size(px(12.))
+                .cursor_pointer()
+                .text_color(col(DIM))
+                .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
+                .child(if self.rail_collapsed { "»" } else { "«" })
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.rail_collapsed = !this.rail_collapsed;
+                    cx.notify();
+                })),
+        );
+        rail = rail.child(icons);
+        if !self.rail_collapsed {
+            let panel: AnyElement = match self.rail {
+                RailTab::Explorer => self.render_explorer(cx),
+                RailTab::Components => self.render_parts(cx),
+                RailTab::Ics => self.render_ic_browser(cx),
+            };
+            rail = rail.child(panel);
+        }
+        rail.into_any_element()
+    }
+
+    /// Directory the explorer action buttons operate on: the selected
+    /// folder (or the selected file's parent), else the project root.
+    fn explorer_target_dir(&self) -> Option<PathBuf> {
+        let root = self.project.as_ref()?.root.clone();
+        match &self.explorer_selected {
+            Some(rel) => {
+                let abs = root.join(rel);
+                if abs.is_dir() {
+                    Some(abs)
+                } else {
+                    abs.parent().map(|p| p.to_path_buf())
+                }
+            }
+            None => Some(root),
+        }
+    }
+
+    fn render_explorer(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(proj) = self.project.clone() else {
+            return div()
+                .id("rail-exp-empty")
+                .w(px(RAIL_W))
+                .h_full()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_2()
+                .child(
+                    div()
+                        .child("EXPLORER")
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(alpha(col(DIM), 0.9)),
+                )
+                .child(
+                    div()
+                        .child("No project open.")
+                        .text_size(px(11.))
+                        .text_color(alpha(col(DIM), 0.8)),
+                )
+                .child(self.tool_button("exp-open-proj", "Open Project…", ButtonStyle::Default, cx, |this, cx| {
+                    this.pick_project_folder(cx);
+                }))
+                .into_any_element();
+        };
+        if self.tree_cache.is_none() || self.tree_cache_root.as_ref() != Some(&proj.root) {
+            self.tree_cache = Some(proj.scan());
+            self.tree_cache_root = Some(proj.root.clone());
+        }
+        let rows = explorer_rows(self.tree_cache.as_ref().unwrap(), &self.collapsed_dirs);
+        let mut panel = div()
+            .id("rail-exp")
+            .w(px(RAIL_W))
+            .h_full()
+            .flex_shrink()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .overflow_y_scroll();
+        panel = panel
+            .child(
+                div()
+                    .child(proj.meta.name.to_uppercase())
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(alpha(col(DIM), 0.9))
+                    .px_1(),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(self.tool_button("exp-new-circ", "+Cir", ButtonStyle::Default, cx, |this, cx| {
+                        if let Some(dir) = this.explorer_target_dir() {
+                            this.prompt = Some(TextPrompt {
+                                title: "New Circuit".into(),
+                                label: "CIRCUIT NAME (.lcr)".into(),
+                                value: "untitled".into(),
+                                action: PromptAction::NewCircuitIn(dir),
+                            });
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.tool_button("exp-new-ic", "+IC", ButtonStyle::Default, cx, |this, cx| {
+                        if let Some(dir) = this.explorer_target_dir() {
+                            this.prompt = Some(TextPrompt {
+                                title: "New IC".into(),
+                                label: "IC NAME (.lic)".into(),
+                                value: "untitled".into(),
+                                action: PromptAction::NewIcIn(dir),
+                            });
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.tool_button("exp-new-dir", "+Dir", ButtonStyle::Default, cx, |this, cx| {
+                        if let Some(dir) = this.explorer_target_dir() {
+                            this.prompt = Some(TextPrompt {
+                                title: "New Folder".into(),
+                                label: "FOLDER NAME".into(),
+                                value: "untitled".into(),
+                                action: PromptAction::NewFolderIn(dir),
+                            });
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.tool_button("exp-ren", "Ren", ButtonStyle::Default, cx, |this, cx| {
+                        if let Some(rel) = this.explorer_selected.clone() {
+                            let stem = rel
+                                .file_stem()
+                                .and_then(|s| s.to_str())
+                                .unwrap_or("untitled")
+                                .to_string();
+                            this.prompt = Some(TextPrompt {
+                                title: "Rename".into(),
+                                label: "NEW NAME".into(),
+                                value: stem,
+                                action: PromptAction::RenameFile {
+                                    from: this.project.as_ref().map(|p| p.root.join(&rel)).unwrap_or(rel),
+                                },
+                            });
+                            cx.notify();
+                        } else {
+                            this.status = "Select a file or folder to rename".into();
+                            cx.notify();
+                        }
+                    }))
+                    .child(self.tool_button("exp-del", "Del", ButtonStyle::Danger, cx, |this, cx| {
+                        if let Some(rel) = this.explorer_selected.clone() {
+                            this.confirm = Some(ConfirmState {
+                                title: "Delete".into(),
+                                message: format!("Delete \"{}\"? This cannot be undone.", rel.to_string_lossy()),
+                                action: ConfirmAction::DeletePaths(vec![rel]),
+                                destructive: true,
+                            });
+                            cx.notify();
+                        }
+                    })),
+            );
+        for (i, row) in rows.into_iter().enumerate() {
+            let name = row
+                .rel
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("?")
+                .to_string();
+            let rel = row.rel.clone();
+            let is_sel = self.explorer_selected.as_ref() == Some(&rel);
+            let dirty_open = self.tabs.iter().any(|t| {
+                t.path.as_ref().map(|p| self.project.as_ref().map(|pr| pr.root.join(&rel) == *p).unwrap_or(false)).unwrap_or(false) && t.dirty
+            });
+            let label = if row.is_dir {
+                let open = !self.collapsed_dirs.contains(&rel);
+                format!("{} {}", if open { "▾" } else { "▸" }, name)
+            } else {
+                let tag = match row.kind {
+                    Some(DocKind::Circuit) => "[c] ",
+                    Some(DocKind::Ic) => "[i] ",
+                    _ => "",
+                };
+                format!("{tag}{name}{}", if dirty_open { " ●" } else { "" })
+            };
+            panel = panel.child(
+                div()
+                    .id(("exp-row", i))
+                    .flex()
+                    .items_center()
+                    .pl(px(4. + row.depth as f32 * 12.))
+                    .pr(px(2.))
+                    .py(px(2.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(if is_sel { alpha(col(ACCENT), 0.14) } else { alpha(col(0xffffff), 0.) })
+                    .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
+                    .child(
+                        div()
+                            .child(label)
+                            .text_size(px(11.))
+                            .text_color(col(if row.is_dir { DIM } else { TEXT })),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.explorer_selected = Some(rel.clone());
+                        this.search_focus = None;
+                        if row.is_dir {
+                            if this.collapsed_dirs.contains(&rel) {
+                                this.collapsed_dirs.remove(&rel);
+                            } else {
+                                this.collapsed_dirs.insert(rel.clone());
+                            }
+                        } else if let Some(proj) = this.project.clone() {
+                            this.open_path(proj.root.join(&rel), cx);
+                            return;
+                        }
+                        cx.notify();
+                    })),
+            );
+        }
+        panel.into_any_element()
+    }
+
+    fn search_box(&mut self, field: SearchField, id: &'static str, placeholder: &'static str, cx: &mut Context<Self>) -> Stateful<Div> {
+        let (value, focused) = match field {
+            SearchField::Components => (self.comp_search.clone(), self.search_focus == Some(SearchField::Components)),
+            SearchField::Ics => (self.ic_search.clone(), self.search_focus == Some(SearchField::Ics)),
+        };
+        div()
+            .id(id)
+            .px_2()
+            .py(px(3.))
+            .rounded_sm()
+            .bg(col(0x0d1117))
+            .border_1()
+            .border_color(if focused { col(ACCENT) } else { col(BORDER) })
+            .cursor_pointer()
+            .on_click(cx.listener(move |this, _, _, cx| {
+                this.search_focus = Some(field);
+                cx.notify();
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .child(if value.is_empty() {
+                        placeholder.to_string()
+                    } else {
+                        format!("{}{}", value, if focused { "▏" } else { "" })
+                    })
+                    .text_size(px(11.))
+                    .text_color(col(if value.is_empty() { DIM } else { TEXT })),
+            )
+    }
+
+    fn render_parts(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let kinds = filter_kinds(&self.comp_search, self.comp_filter);
+        let mut panel = div()
+            .id("rail-parts")
+            .w(px(RAIL_W))
+            .h_full()
+            .flex_shrink()
             .flex()
             .flex_col()
             .gap_1()
@@ -1334,113 +4351,234 @@ impl LogixApp {
                 div()
                     .child("COMPONENTS")
                     .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
                     .text_color(alpha(col(DIM), 0.9))
-                    .px_1()
-                    .pb_1(),
+                    .px_1(),
             )
-            .children(ALL_KINDS.iter().enumerate().map(|(i, &k)| {
-                let color = kind_color(k);
+            .child(self.search_box(SearchField::Components, "parts-search", "Search parts…", cx))
+            .child(
                 div()
-                    .id(("pal", i))
                     .flex()
-                    .items_center()
-                    .gap_2()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(
+                        [CompFilter::All, CompFilter::Inputs, CompFilter::Outputs, CompFilter::Logic]
+                            .into_iter()
+                            .enumerate()
+                            .map(|(i, f)| {
+                                let on = self.comp_filter == f;
+                                div()
+                                    .id(("chip", i))
+                                    .px_2()
+                                    .py(px(1.))
+                                    .rounded_sm()
+                                    .text_size(px(10.))
+                                    .cursor_pointer()
+                                    .text_color(col(if on { BG } else { TEXT }))
+                                    .bg(if on { col(ACCENT) } else { alpha(col(0xffffff), 0.07) })
+                                    .hover(|s| s.bg(if on { col(ACCENT) } else { alpha(col(0xffffff), 0.14) }))
+                                    .child(f.label())
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.comp_filter = f;
+                                        cx.notify();
+                                    }))
+                            }),
+                    ),
+            );
+        for (i, k) in kinds.into_iter().enumerate() {
+            panel = panel.child(self.component_row(k, "rail-pal", i, cx));
+        }
+        panel = panel.child(div().flex_1()).child(
+            div()
+                .child("Click to place at the canvas centre")
+                .text_size(px(9.))
+                .text_color(alpha(col(DIM), 0.55))
+                .px_1(),
+        );
+        panel.into_any_element()
+    }
+
+    fn component_row(&mut self, k: Kind, prefix: &'static str, i: usize, cx: &mut Context<Self>) -> Stateful<Div> {
+        let color = kind_color(k);
+        div()
+            .id((prefix, i))
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
+            .active(|s| s.opacity(0.7))
+            .when(k.is_gate(), |row| {
+                row.child(
+                    div()
+                        .relative()
+                        .size(px(22.))
+                        .child(
+                            canvas(
+                                move |_, _, _| {},
+                                move |bounds, _, window, _| {
+                                    let (w, h) = kind_size(k);
+                                    let sc = (22. / w).min(22. / h);
+                                    let mut b2 = bounds;
+                                    b2.origin = b2.origin
+                                        + point(px((22. - w * sc) / 2.), px((22. - h * sc) / 2.));
+                                    paint_gate_symbol(window, b2, k, color, sc);
+                                },
+                            )
+                            .absolute()
+                            .inset_0(),
+                        ),
+                )
+            })
+            .when(!k.is_gate(), |row| {
+                row.child(div().size(px(9.)).rounded_full().bg(color))
+            })
+            .child(
+                div()
+                    .child(k.name())
+                    .text_size(px(11.))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(col(TEXT)),
+            )
+            .on_click(cx.listener(move |this, _, _, cx| this.add_component(k, cx)))
+    }
+
+    fn render_ic_browser(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let q = self.ic_search.trim().to_lowercase();
+        let matches = |name: &str| q.is_empty() || name.to_lowercase().contains(&q);
+        let mut proj_defs: Vec<(String, String, String, usize)> = Vec::new();
+        let mut global_defs: Vec<(String, String, String, usize)> = Vec::new();
+        for (i, e) in self.ic_lib.entries.iter().enumerate() {
+            if !matches(&e.name) && !e.description.to_lowercase().contains(&q) {
+                continue;
+            }
+            let sub = format!("{} in → {} out", e.def.num_inputs(), e.def.num_outputs());
+            match e.scope {
+                IcScope::Project => proj_defs.push((e.name.clone(), sub, e.description.clone(), i)),
+                _ => global_defs.push((e.name.clone(), sub, e.description.clone(), i)),
+            }
+        }
+        let mut panel = div()
+            .id("rail-ics")
+            .w(px(RAIL_W))
+            .h_full()
+            .flex_shrink()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .child("ICS")
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(col(0xd29922))
+                    .px_1(),
+            )
+            .child(self.search_box(SearchField::Ics, "ics-search", "Search ICs…", cx));
+        let group = |title: &'static str, list: Vec<(String, String, String, usize)>| {
+            let mut g = div().flex().flex_col().gap_1().child(
+                div()
+                    .child(title)
+                    .text_size(px(9.))
+                    .text_color(alpha(col(DIM), 0.9))
+                    .px_1(),
+            );
+            for (j, (name, sub, desc, lib_ix)) in list.into_iter().enumerate() {
+                let mut row = div()
+                    .id((if title == "PROJECT" { "icp" } else { "icg" }, j))
+                    .flex()
+                    .flex_col()
                     .px_2()
                     .py_1()
                     .rounded_sm()
                     .cursor_pointer()
-                    .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
-                    .active(|s| s.opacity(0.7))
-                    .when(k.is_gate(), |row| {
-                        row.child(
-                            div()
-                                .relative()
-                                .size(px(22.))
-                                .child(
-                                    canvas(
-                                        move |_, _, _| {},
-                                        move |bounds, _, window, _| {
-                                            let (w, h) = kind_size(k);
-                                            let sc = (22. / w).min(22. / h);
-                                            let mut b2 = bounds;
-                                            b2.origin = b2.origin
-                                                + point(px((22. - w * sc) / 2.), px((22. - h * sc) / 2.));
-                                            paint_gate_symbol(window, b2, k, color, sc);
-                                        },
-                                    )
-                                    .absolute()
-                                    .inset_0(),
-                                ),
-                        )
-                    })
-                    .when(!k.is_gate(), |row| {
-                        row.child(div().size(px(9.)).rounded_full().bg(color))
-                    })
+                    .hover(|st| st.bg(alpha(col(0xffffff), 0.07)))
+                    .active(|st| st.opacity(0.7))
                     .child(
                         div()
-                            .child(k.name())
+                            .child(name)
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(col(TEXT)),
+                            .text_color(col(0xd29922)),
                     )
-                    .on_click(cx.listener(move |this, _, _, cx| this.add_component(k, cx)))
-            }))
-            .when(!self.library.is_empty(), |pal| {
-                pal.child(
+                    .child(
                         div()
-                            .child("IC LIBRARY")
-                            .text_size(px(10.))
-                            .text_color(alpha(col(0xd29922), 1.0))
-                            .px_1()
-                            .pt_1(),
-                    )
-                    .children(self.library.iter().enumerate().map(|(i, def)| {
+                            .child(sub)
+                            .text_size(px(9.))
+                            .text_color(alpha(col(DIM), 0.8)),
+                    );
+                if !desc.is_empty() {
+                    row = row.child(
                         div()
-                            .id(("iclib", i))
-                            .flex()
-                            .flex_col()
-                            .px_2()
-                            .py_1()
-                            .rounded_sm()
-                            .cursor_pointer()
-                            .hover(|st| st.bg(alpha(col(0xffffff), 0.07)))
-                            .active(|st| st.opacity(0.7))
-                            .child(
-                                div()
-                                    .child(def.name.clone())
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(col(0xd29922)),
-                            )
-                            .child(
-                                div()
-                                    .child(format!(
-                                        "{} in → {} out",
-                                        def.num_inputs(),
-                                        def.num_outputs()
-                                    ))
-                                    .text_size(px(9.))
-                                    .text_color(alpha(col(DIM), 0.8)),
-                            )
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let def = this.library[i].clone();
-                                let (w, h) = ic_size(&def);
-                                let spot = this.center_spot(w, h);
-                                let id = this.circuit.add_ic(def, spot.0, spot.1);
-                                this.selected = Some(id);
-                                this.status = "IC placed — wire its pins like any gate".into();
-                                cx.notify();
-                            }))
-                    }))
-            })
-            .child(div().flex_1())
-            .child(
-                div()
-                    .child("Click to place at the canvas centre")
-                    .text_size(px(9.))
-                    .text_color(alpha(col(DIM), 0.55))
-                    .px_1(),
+                            .child(desc.chars().take(60).collect::<String>())
+                            .text_size(px(9.))
+                            .text_color(alpha(col(DIM), 0.6)),
+                    );
+                }
+                g = g.child(
+                    row
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(entry) = this.ic_lib.entries.get(lib_ix).cloned() {
+                                this.place_ic(&entry, cx);
+                            }
+                        }))
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(move |this, ev, _, cx| {
+                                if let Some(entry) = this.ic_lib.entries.get(lib_ix).cloned() {
+                                    match entry.path {
+                                        Some(path) => this.open_path(path, cx),
+                                        None => {
+                                            this.status = "Built-in ICs can't be edited".into();
+                                            cx.notify();
+                                        }
+                                    }
+                                }
+                                let _ = ev;
+                                cx.stop_propagation();
+                            }),
+                        ),
+                );
+            }
+            g
+        };
+        if !proj_defs.is_empty() || self.project.is_some() {
+            panel = panel.child(group("PROJECT", proj_defs));
+        }
+        panel = panel.child(group("GLOBAL", global_defs));
+        panel.into_any_element()
+    }
+
+    fn place_ic(&mut self, entry: &IcEntry, cx: &mut Context<Self>) {
+        if self.is_home() {
+            self.status = "Open a circuit tab first".into();
+            cx.notify();
+            return;
+        }
+        let def = entry.def.clone();
+        if self.would_create_loop(&def) {
+            self.status = format!(
+                "Can't place {} here — it already contains this document (loop)",
+                def.name
             )
+            .into();
+            cx.notify();
+            return;
+        }
+        let source = Some(IcSource { scope: entry.scope, id: entry.id.clone() });
+        let (w, h) = ic_size(&def);
+        let spot = self.center_spot(w, h);
+        let id = self.circuit.add_ic_ref(def.clone(), source, spot.0, spot.1);
+        self.selected.clear();
+        self.selected.insert(id);
+        self.mark_dirty();
+        self.status = format!("IC {} placed — wire its pins like any gate", def.name).into();
+        self.settle_now(cx);
     }
 
     fn render_components(&mut self, cx: &mut Context<Self>) -> Vec<AnyElement> {
@@ -1452,9 +4590,9 @@ impl LogixApp {
             let zoom = self.zoom;
             let (w, h) = c.size();
             let pin_hit = (14. * zoom).clamp(8., 18.);
-            let is_sel = self.selected == Some(id);
+            let is_sel = self.selected.contains(&id);
             let color = kind_color(kind);
-            let is_dragging = self.dragging.as_ref().map(|d| d.id == id).unwrap_or(false);
+            let is_dragging = self.dragging.as_ref().map(|d| d.ids.contains(&id)).unwrap_or(false);
             let element_pos = self.element_pos(point(px(c.x), px(c.y)));
 
             // Body content per kind
@@ -1659,42 +4797,7 @@ impl LogixApp {
                 .on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                        this.component_mouse_down(id, ev.position, cx);
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(move |this, ev: &MouseDownEvent, window, cx| {
-                        let kind = this
-                            .circuit
-                            .components
-                            .get(&id)
-                            .map(|c| c.kind)
-                            .unwrap_or(Kind::Led);
-                        if kind == Kind::Matrix {
-                            let vp = window.viewport_size();
-                            let x = f32::from(ev.position.x).min(f32::from(vp.width) - 210.);
-                            let y = f32::from(ev.position.y).min(f32::from(vp.height) - 230.);
-                            this.matrix_menu = Some(MatrixMenu {
-                                id,
-                                pos: point(px(x.max(0.)), px(y.max(0.))),
-                                typed: String::new(),
-                            });
-                            this.status = "Set the matrix size — Enter applies".into();
-                        } else if kind == Kind::Clock {
-                            let vp = window.viewport_size();
-                            let x = f32::from(ev.position.x).min(f32::from(vp.width) - 220.);
-                            let y = f32::from(ev.position.y).min(f32::from(vp.height) - 250.);
-                            this.clock_menu = Some(ClockMenu {
-                                id,
-                                pos: point(px(x.max(0.)), px(y.max(0.))),
-                                typed: String::new(),
-                            });
-                            this.status = "Set the clock speed — Enter applies".into();
-                        } else {
-                            this.remove_component(id, cx);
-                        }
-                        cx.stop_propagation();
+                        this.component_mouse_down(id, ev.position, ev.modifiers.control, cx);
                     }),
                 );
 
@@ -1819,10 +4922,11 @@ impl LogixApp {
             .child(
                 div()
                     .child(format!(
-                        "{}  ·  {} components  ·  {} wires  ·  zoom {}%",
+                        "{}  ·  {} components  ·  {} wires  ·  {} selected  ·  zoom {}%",
                         if self.running { "RUNNING" } else { "PAUSED" },
                         self.circuit.components.len(),
                         self.circuit.wires.len(),
+                        self.selected.len(),
                         (self.zoom * 100.) as i32
                     ))
                     .text_size(px(11.))
@@ -1830,7 +4934,7 @@ impl LogixApp {
             )
             .child(
                 div()
-                    .child("click INPUT to toggle · click CLOCK to change speed · drag pin → pin to wire · drag gates to move · drag empty space to pan · right-click deletes · space = run/pause · del = remove")
+                    .child("click INPUT to toggle · drag pin → pin to wire · drag gates to move · left-drag selects · right-drag pans · right-click = menu · C converts selection · space = run/pause · del = remove")
                     .text_size(px(10.))
                     .text_color(alpha(col(DIM), 0.45)),
             )
@@ -1866,16 +4970,7 @@ fn render_pin(
         )
 }
 
-fn paint_scene(
-    window: &mut gpui::Window,
-    bounds: Bounds<Pixels>,
-    pan: Point<Pixels>,
-    zoom: f32,
-    wires: Vec<WireGeom>,
-    pending: Option<(Point<Pixels>, Point<Pixels>)>,
-) {
-    // Grid lines (window coordinates). Step adapts so lines stay >=40px
-    // apart on screen — keeps quad counts low at extreme zoom-out.
+fn paint_grid_lines(window: &mut gpui::Window, bounds: Bounds<Pixels>, pan: Point<Pixels>, zoom: f32) {
     let step_screen = (40. * zoom).max(40.);
     let x0 = f32::from(bounds.origin.x);
     let y0 = f32::from(bounds.origin.y);
@@ -1905,6 +5000,24 @@ fn paint_scene(
             alpha(col(0xffffff), 0.035),
         ));
     }
+}
+
+fn paint_scene(
+    window: &mut gpui::Window,
+    bounds: Bounds<Pixels>,
+    pan: Point<Pixels>,
+    zoom: f32,
+    wires: Vec<WireGeom>,
+    pending: Option<(Point<Pixels>, Point<Pixels>)>,
+    show_grid: bool,
+) {
+    // Grid lines (window coordinates). Step adapts so lines stay >=40px
+    // apart on screen — keeps quad counts low at extreme zoom-out.
+    if show_grid {
+        paint_grid_lines(window, bounds, pan, zoom);
+    }
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
 
     // canvas coords (model space) -> window coords
     let win = |p: Point<Pixels>| {
@@ -2103,7 +5216,7 @@ fn fit_transform(min: (f32, f32), max: (f32, f32), viewport: (f32, f32)) -> (f32
 
 #[cfg(test)]
 mod ui_tests {
-    use super::{fit_transform, parse_period_us};
+    use super::{filter_kinds, fit_transform, parse_period_us, CompFilter, ALL_KINDS};
 
     #[test]
     fn parse_periods() {
@@ -2119,6 +5232,74 @@ mod ui_tests {
         assert_eq!(parse_period_us(""), None);
         assert_eq!(parse_period_us("0.05ms"), None); // below the 0.1ms floor
         assert_eq!(parse_period_us("-5"), None);
+    }
+
+    #[test]
+    fn marquee_selects_intersecting() {
+        use crate::circuit::{Circuit, Kind};
+        use gpui::{point, px};
+        let mut c = Circuit::empty();
+        let a = c.add(Kind::Input, 0., 0.);
+        let b = c.add(Kind::Led, 200., 0.);
+        // Small box around the input only.
+        let sel = super::LogixApp::marquee_select_at(&c, point(px(-10.), px(-10.)), point(px(100.), px(100.)));
+        assert!(sel.contains(&a));
+        assert!(!sel.contains(&b));
+        // Big box grabs everything (reversed corners work too).
+        let sel = super::LogixApp::marquee_select_at(&c, point(px(500.), px(500.)), point(px(-50.), px(-50.)));
+        assert_eq!(sel.len(), 2);
+        // Touching edges counts as overlap.
+        assert!(super::rects_overlap(0., 0., 10., 10., 10., 0., 20., 10.));
+        assert!(!super::rects_overlap(0., 0., 10., 10., 11., 0., 20., 10.));
+    }
+
+    #[test]
+    fn filter_kinds_search_and_chips() {
+        use crate::circuit::Kind;
+        // Empty query returns everything in palette order.
+        assert_eq!(filter_kinds("", CompFilter::All).len(), ALL_KINDS.len());
+        // Search is case-insensitive substring on the display name.
+        assert_eq!(filter_kinds("and", CompFilter::All), vec![Kind::And, Kind::Nand]);
+        assert_eq!(filter_kinds("MATRIX", CompFilter::All), vec![Kind::Matrix]);
+        assert_eq!(filter_kinds("zzz", CompFilter::All), vec![]);
+        // Chips partition the palette.
+        assert_eq!(
+            filter_kinds("", CompFilter::Inputs),
+            vec![Kind::Input, Kind::Button, Kind::Clock]
+        );
+        assert_eq!(
+            filter_kinds("", CompFilter::Outputs),
+            vec![Kind::Led, Kind::Seg, Kind::Matrix]
+        );
+        assert_eq!(filter_kinds("", CompFilter::Logic).len(), 7);
+        // Query + chip combine.
+        assert_eq!(filter_kinds("or", CompFilter::Logic), vec![Kind::Or, Kind::Nor, Kind::Xor, Kind::Xnor]);
+        assert_eq!(filter_kinds("or", CompFilter::Inputs), vec![]);
+    }
+
+    #[test]
+    fn explorer_rows_hide_collapsed() {
+        use crate::project::{DocKind, ProjectTree, TreeEntry};
+        use std::collections::HashSet;
+        use std::path::PathBuf;
+        let tree = ProjectTree {
+            entries: vec![
+                TreeEntry { rel: "b.lcr".into(), is_dir: false, kind: Some(DocKind::Circuit) },
+                TreeEntry { rel: "sub".into(), is_dir: true, kind: None },
+                TreeEntry { rel: "sub/c.lic".into(), is_dir: false, kind: Some(DocKind::Ic) },
+                TreeEntry { rel: "a.lcr".into(), is_dir: false, kind: Some(DocKind::Circuit) },
+            ],
+        };
+        let rows = super::explorer_rows(&tree, &HashSet::new());
+        let names: Vec<_> = rows.iter().map(|r| r.rel.to_string_lossy().into_owned()).collect();
+        assert_eq!(names, vec!["a.lcr", "b.lcr", "sub", "sub/c.lic"]);
+        assert_eq!(rows[2].depth, 0);
+        assert_eq!(rows[3].depth, 1);
+        let mut collapsed = HashSet::new();
+        collapsed.insert(PathBuf::from("sub"));
+        let rows = super::explorer_rows(&tree, &collapsed);
+        assert_eq!(rows.len(), 3);
+        assert!(rows.iter().all(|r| r.rel != PathBuf::from("sub/c.lic")));
     }
 
     #[test]
@@ -2267,12 +5448,7 @@ fn dialog_field(
         )
 }
 
-fn render_compile_dialog(
-    name: String,
-    desc: String,
-    field: usize,
-    cx: &mut Context<LogixApp>,
-) -> Div {
+fn render_compile_dialog(d: IcDialog, summary: String, cx: &mut Context<LogixApp>) -> Div {
     // Test mode (LOGIX_DIALOG) shifts the dialog left so screenshots are not
     // occluded by system popups that also centre on screen.
     let test_mode = std::env::var("LOGIX_DIALOG").is_ok();
@@ -2303,23 +5479,57 @@ fn render_compile_dialog(
                         .flex_col()
                         .child(
                             div()
-                                .child("COMPILE IC")
+                                .child("CONVERT SELECTION TO IC")
                                 .text_size(px(15.))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(col(ACCENT)),
                         )
                         .child(
                             div()
-                                .child("the whole canvas becomes one chip — INPUT/BUTTONs become its input pins, LEDs become its output pins")
+                                .child(summary)
                                 .text_size(px(10.))
                                 .text_color(alpha(col(DIM), 0.95)),
                         ),
                 )
-                .child(dialog_field("NAME", name, field == 0, 0, cx))
-                .child(dialog_field("DESCRIPTION", desc, field == 1, 1, cx))
+                .child(dialog_field("NAME", d.name.clone(), d.field == 0, 0, cx))
+                .child(dialog_field("DESCRIPTION", d.desc.clone(), d.field == 1, 1, cx))
                 .child(
                     div()
-                        .child("type · TAB switches field · ENTER compiles · ESC cancels")
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(
+                            div()
+                                .child("SAVE IN")
+                                .text_size(px(9.))
+                                .text_color(alpha(col(DIM), 0.9)),
+                        )
+                        .child({
+                            let selected_ix = d
+                                .dest_project
+                                .as_ref()
+                                .and_then(|r| d.dest_options.iter().position(|(_, rr)| rr == r));
+                            let mut dests = div().flex().flex_col().gap_1();
+                            dests = dests.child(dest_row(
+                                "Global library",
+                                selected_ix.is_none(),
+                                ("icdest", usize::MAX),
+                                cx,
+                            ));
+                            for (i, (name, _)) in d.dest_options.iter().enumerate() {
+                                dests = dests.child(dest_row(
+                                    &format!("Project: {name}"),
+                                    selected_ix == Some(i),
+                                    ("icdest", i),
+                                    cx,
+                                ));
+                            }
+                            dests
+                        }),
+                )
+                .child(
+                    div()
+                        .child("type · TAB switches field · ENTER converts · ESC cancels")
                         .text_size(px(10.))
                         .text_color(alpha(col(DIM), 0.6)),
                 )
@@ -2341,7 +5551,7 @@ fn render_compile_dialog(
                                 .hover(|st| st.bg(alpha(col(DANGER), 0.3)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dialog = None;
-                                    this.status = "Compile cancelled".into();
+                                    this.status = "Convert cancelled".into();
                                     cx.notify();
                                 }))
                                 .child("CANCEL"),
@@ -2359,10 +5569,40 @@ fn render_compile_dialog(
                                 .bg(col(HIGH))
                                 .hover(|st| st.bg(alpha(col(HIGH), 0.85)))
                                 .on_click(cx.listener(|this, _, _, cx| this.do_compile(cx)))
-                                .child("COMPILE"),
+                                .child("CONVERT"),
                         ),
                 ),
         )
+}
+
+fn dest_row(label: &str, selected: bool, id: impl Into<ElementId>, cx: &mut Context<LogixApp>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .flex()
+        .items_center()
+        .gap_2()
+        .px_2()
+        .py_1()
+        .rounded_sm()
+        .cursor_pointer()
+        .bg(if selected { alpha(col(ACCENT), 0.16) } else { alpha(col(0xffffff), 0.04) })
+        .hover(|s| s.bg(alpha(col(ACCENT), 0.12)))
+        .child(
+            div()
+                .size(px(10.))
+                .rounded_full()
+                .bg(col(if selected { ACCENT } else { DIM })),
+        )
+        .child(
+            div()
+                .child(label.to_string())
+                .text_size(px(11.))
+                .text_color(col(TEXT)),
+        )
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.cycle_ic_dest();
+            cx.notify();
+        }))
 }
 
 fn render_clock_menu(
@@ -2622,6 +5862,7 @@ fn render_matrix_menu(
                             this.circuit.resize_matrix(id, w, h);
                             this.matrix_menu = None;
                             this.status = format!("Matrix resized to {}x{}", w, h).into();
+                            this.mark_dirty();
                             cx.notify();
                         }))
                         .child(label)
@@ -2734,35 +5975,6 @@ fn sanitize_filename(name: &str) -> String {
     } else {
         clean
     }
-}
-
-fn save_ic_def(def: &IcDef) -> Result<std::path::PathBuf, String> {
-    let dir = ics_dir();
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let path = dir.join(format!("{}.json", sanitize_filename(&def.name)));
-    let json =
-        serde_json::to_string_pretty(def).map_err(|e| e.to_string())?;
-    std::fs::write(&path, json).map_err(|e| e.to_string())?;
-    Ok(path)
-}
-
-fn load_ic_library() -> Vec<IcDef> {
-    let mut out = Vec::new();
-    if let Ok(entries) = std::fs::read_dir(ics_dir()) {
-        let mut paths: Vec<_> = entries
-            .filter_map(|e| e.ok().map(|e| e.path()))
-            .filter(|p| p.extension().map(|e| e == "json").unwrap_or(false))
-            .collect();
-        paths.sort();
-        for path in paths {
-            if let Ok(json) = std::fs::read_to_string(&path) {
-                if let Ok(def) = serde_json::from_str::<IcDef>(&json) {
-                    out.push(def);
-                }
-            }
-        }
-    }
-    out
 }
 
 /// Parse a clock period/frequency expression into microseconds.
@@ -2880,6 +6092,7 @@ impl Render for LogixApp {
         let bounds_rc = self.canvas_bounds.clone();
         let pan = self.pan;
         let zoom = self.zoom;
+        let show_grid = self.show_grid;
         // Wire geometry is in canvas coordinates; paint_scene converts to
         // window coordinates (bounds.origin + pan + canvas coords).
         let wires = self.wire_geoms();
@@ -2896,19 +6109,62 @@ impl Render for LogixApp {
             },
             move |bounds, _, window, _| {
                 let _ = bounds;
-                paint_scene(window, bounds, pan, zoom, wires, pending);
+                paint_scene(window, bounds, pan, zoom, wires, pending, show_grid);
             },
         )
         .absolute()
         .inset_0();
 
         let toolbar = self.render_toolbar(cx);
-        let palette = self.render_palette(cx);
+        let menubar = self.render_menubar(cx);
+        let tabrow = self.render_tabrow(cx);
+        let rail = self.render_rail(cx);
         let status_bar = self.render_status_bar(cx);
+        let dropdown = self.render_menu_dropdown(cx);
+        let convert_summary = self.convert_summary();
+        let is_home = self.is_home();
+
+        let content: AnyElement = if is_home {
+            self.render_home(cx)
+        } else {
+            let marquee = self.marquee.map(|(a, b)| {
+                let (x0, y0, x1, y1) = normalize_rect(a, b);
+                let p0 = self.element_pos(point(px(x0), px(y0)));
+                div()
+                    .absolute()
+                    .left(p0.x)
+                    .top(p0.y)
+                    .w(px((x1 - x0) * self.zoom))
+                    .h(px((y1 - y0) * self.zoom))
+                    .border_1()
+                    .border_color(col(ACCENT))
+                    .bg(alpha(col(ACCENT), 0.08))
+            });
+            div()
+                .relative()
+                .flex_1()
+                .h_full()
+                .overflow_hidden()
+                .bg(col(BG))
+                .child(canvas_layer)
+                .children(components)
+                .when_some(marquee, |el, m| el.child(m))
+                .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
+                .on_mouse_down(MouseButton::Right, cx.listener(Self::canvas_mouse_down))
+                .on_mouse_move(cx.listener(Self::canvas_mouse_move))
+                .on_mouse_up(MouseButton::Left, cx.listener(Self::canvas_mouse_up))
+                .on_mouse_up(MouseButton::Right, cx.listener(Self::canvas_mouse_up))
+                .on_scroll_wheel(cx.listener(Self::canvas_scroll))
+                .into_any_element()
+        };
 
         let menu_open = self.dialog.is_some()
             || self.clock_menu.is_some()
-            || self.matrix_menu.is_some();
+            || self.matrix_menu.is_some()
+            || self.prompt.is_some()
+            || self.confirm.is_some()
+            || self.context_menu.is_some()
+            || self.search_focus.is_some();
         div()
             .id("root")
             .key_context(if menu_open { "Dialog" } else { "Logix" })
@@ -2916,6 +6172,11 @@ impl Render for LogixApp {
             .on_key_down(cx.listener(Self::root_key_down))
             .on_action(cx.listener(Self::delete_selected))
             .on_action(cx.listener(Self::duplicate_selected))
+            .on_action(cx.listener(Self::copy_selection))
+            .on_action(cx.listener(Self::cut_selection))
+            .on_action(cx.listener(Self::paste_selection))
+            .on_action(cx.listener(Self::select_all_action))
+            .on_action(cx.listener(Self::convert_selection))
             .on_action(cx.listener(Self::cancel_pending))
             .on_action(cx.listener(Self::toggle_run))
             .on_action(cx.listener(Self::cycle_speed))
@@ -2928,13 +6189,15 @@ impl Render for LogixApp {
             .flex_col()
             .bg(col(BG))
             .text_color(col(TEXT))
+            .child(menubar)
+            .child(tabrow)
             .child(toolbar)
             .child(
                 div()
                     .flex()
                     .flex_1()
                     .min_h_0()
-                    .child(palette)
+                    .child(rail)
                     .child(
                         div()
                             .relative()
@@ -2942,33 +6205,21 @@ impl Render for LogixApp {
                             .h_full()
                             .overflow_hidden()
                             .bg(col(BG))
-                            .child(canvas_layer)
-                            .children(components)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(Self::canvas_mouse_down),
-                            )
-                            .on_mouse_down(
-                                MouseButton::Right,
-                                cx.listener(Self::canvas_mouse_down),
-                            )
-                            .on_mouse_move(cx.listener(Self::canvas_mouse_move))
-                            .on_mouse_up(
-                                MouseButton::Left,
-                                cx.listener(Self::canvas_mouse_up),
-                            )
-                            .on_scroll_wheel(cx.listener(Self::canvas_scroll)),
+                            .child(content),
                     ),
             )
             .child(status_bar)
-            .when_some(
-                self.dialog
-                    .as_ref()
-                    .map(|d| (d.name.clone(), d.desc.clone(), d.field)),
-                |root, (name, desc, field)| {
-                    root.child(render_compile_dialog(name, desc, field, cx))
-                },
-            )
+            .when_some(dropdown, |root, dd| root.child(dd))
+            .when_some(self.render_context_menu(cx), |root, m| root.child(m))
+            .when_some(self.confirm.clone(), |root, state| {
+                root.child(self.render_confirm(&state, cx))
+            })
+            .when_some(self.prompt.clone(), |root, prompt| {
+                root.child(self.render_prompt(&prompt, cx))
+            })
+            .when_some(self.dialog.clone(), |root, d| {
+                root.child(render_compile_dialog(d, convert_summary.clone(), cx))
+            })
             .when_some(
                 self.clock_menu
                     .as_ref()

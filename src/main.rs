@@ -2,6 +2,7 @@
 // Hide the console window in release builds on Windows.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 mod circuit;
+mod project;
 mod theme;
 mod ui;
 
@@ -21,7 +22,12 @@ actions!(
         ClearCircuit,
         LoadDemo,
         CycleSpeed,
-        DuplicateSelection
+        DuplicateSelection,
+        CopySelection,
+        CutSelection,
+        PasteSelection,
+        SelectAll,
+        ConvertSelection
     ]
 );
 
@@ -43,6 +49,11 @@ pub fn main() {
             KeyBinding::new("space", ToggleRun, Some("Logix")),
             KeyBinding::new("ctrl-d", LoadDemo, Some("Logix")),
             KeyBinding::new("d", DuplicateSelection, Some("Logix")),
+            KeyBinding::new("ctrl-c", CopySelection, Some("Logix")),
+            KeyBinding::new("ctrl-x", CutSelection, Some("Logix")),
+            KeyBinding::new("ctrl-v", PasteSelection, Some("Logix")),
+            KeyBinding::new("ctrl-a", SelectAll, Some("Logix")),
+            KeyBinding::new("c", ConvertSelection, Some("Logix")),
             KeyBinding::new("t", CycleSpeed, Some("Logix")),
             KeyBinding::new("ctrl-shift-c", ClearCircuit, Some("Logix")),
         ]);
