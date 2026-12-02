@@ -1,7 +1,7 @@
 LOGIX DEMO CIRCUITS
 ===================
 Load any of these with LOAD (ctrl+O) in logix, or run:
-  logix 09-clock-divider.json
+  logix demos/09-clock-divider.json
 
 01-half-adder.json          SUM = XOR(A,B), CARRY = AND(A,B). Toggle A/B.
 02-sr-latch-memory.json     NAND memory: press SET or RESET once, the LED

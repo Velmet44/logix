@@ -1,16 +1,21 @@
 #!/usr/bin/env bash
 # LOGIX build script (Linux/macOS, plus Windows cross-compile).
 #
-#   ./build.sh            native release build  -> target/release/logix
+#   ./build.sh            native release build  -> target/release/logix (+ demos/)
 #   ./build.sh --windows  Windows .exe via MinGW gnullvm
-#                          -> target/x86_64-pc-windows-gnullvm/release/logix.exe
+#                          -> target/x86_64-pc-windows-gnullvm/release/logix.exe (+ demos/)
+#
+# CARGO_TARGET_DIR is pinned to the project's own target/ dir so a global
+# cargo target-dir setting cannot silently redirect the output elsewhere.
 #
 # Cross-compile prerequisites (one time):
 #   - llvm-mingw (clang + mingw-w64 CRT), e.g. from
 #     https://github.com/mstorsjo/llvm-mingw/releases
 #   - export PATH="$HOME/tools/llvm-mingw/bin:$PATH"
 set -euo pipefail
-cd "$(dirname "$0")"
+ROOT="$(cd "$(dirname "$0")" && pwd)"
+export CARGO_TARGET_DIR="$ROOT/target"
+cd "$ROOT"
 
 command -v cargo >/dev/null 2>&1 || {
     echo "ERROR: cargo not found. Install Rust from https://rustup.rs/." >&2
@@ -25,11 +30,19 @@ if [[ "${1:-}" == "--windows" ]]; then
     }
     echo "Building logix for Windows (x86_64-pc-windows-gnullvm)..."
     cargo build --release --target x86_64-pc-windows-gnullvm
-    echo
-    echo "Built: target/x86_64-pc-windows-gnullvm/release/logix.exe"
+    OUT="$CARGO_TARGET_DIR/x86_64-pc-windows-gnullvm/release"
 else
     echo "Building logix (native release)..."
     cargo build --release
-    echo
-    echo "Built: target/release/logix"
+    OUT="$CARGO_TARGET_DIR/release"
+fi
+
+echo
+echo "Built: $OUT/logix$( [[ "${1:-}" == "--windows" ]] && echo '.exe' )"
+
+# Bundle the demo circuits next to the binary.
+if [[ -d "$ROOT/demos" ]]; then
+    mkdir -p "$OUT/demos"
+    cp -r "$ROOT/demos/." "$OUT/demos/"
+    echo "Demos: $OUT/demos/"
 fi

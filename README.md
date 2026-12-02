@@ -49,7 +49,8 @@ compile your circuits into reusable ICs, and drive LED matrices and
 
 ## Demo pack
 
-`dist/demos/` (also zipped in releases) contains 9 circuits to LOAD:
+`demos/` (also bundled next to the exe by `build.bat` / `build.sh`, and zipped
+in releases) contains 9 circuits to LOAD, plus `demo-circuit.json`:
 
 `01-half-adder` · `02-sr-latch-memory` · `03-full-adder` · `04-mux-selector`
 · `05-led-matrix-painter` · `06-seven-segment` · `07-oscillators`
@@ -58,6 +59,22 @@ compile your circuits into reusable ICs, and drive LED matrices and
 or run one directly: `logix demos/02-sr-latch-memory.json`
 
 ## Building
+
+```bat
+build.bat            :: Windows, native MSVC build -> target\release\logix.exe
+```
+
+```sh
+./build.sh            # Linux/macOS native build -> target/release/logix
+./build.sh --windows  # Windows .exe via MinGW gnullvm
+                      # -> target/x86_64-pc-windows-gnullvm/release/logix.exe
+```
+
+Both scripts pin `CARGO_TARGET_DIR` to the project's own `target/` (so a
+global cargo `target-dir` can't redirect the output elsewhere) and copy
+`demos/` next to the built exe.
+
+Or build directly with cargo:
 
 ```sh
 cargo build --release        # Linux binary -> target/release/logix
@@ -76,12 +93,12 @@ cargo build --release --target x86_64-pc-windows-gnullvm
 
 `.cargo/config.toml` already wires up the gnullvm linker, the static
 unwinder (no `libunwind.dll` dependency) and a DPI-awareness manifest.
-gpui is vendored under `vendor/patches/gpui` so its DirectX shaders compile
-at runtime on the target (no fxc.exe needed when cross-compiling).
+gpui is vendored under `vendor/patches/gpui`; its HLSL shaders are embedded
+at compile time and compiled on the target at startup via `D3DCompile`
+(no fxc.exe needed when cross-compiling).
 Requires Windows 10 1903+.
 
-Ready-made Windows build: `dist/logix-windows.zip` (also attached to
-releases).
+Ready-made Windows builds (exe + `demos/`) are attached to releases.
 
 ## Project layout
 
@@ -90,8 +107,9 @@ src/main.rs     app entry, window creation, key bindings
 src/circuit.rs  data model, geometry, simulation engine, IC compiler, JSON
 src/theme.rs    colours
 src/ui.rs       toolbar, palette, canvas rendering, wiring, menus, dialogs
-vendor/patches/ vendored gpui (runtime-shader patch) + xattr fix
-dist/demos/     demo circuits
+vendor/patches/ vendored gpui (embedded-shader patch) + xattr fix
+demos/          demo circuits (bundled next to the exe by the build scripts)
+docs/           user guide + Windows release notes
 ```
 
 ## Simulation model

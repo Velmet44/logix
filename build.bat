@@ -1,7 +1,12 @@
 @echo off
 setlocal
 REM LOGIX - Windows native build (requires Rust MSVC toolchain + cargo).
-REM Output: target\release\logix.exe
+REM Output: target\release\logix.exe (+ demos\ next to it)
+REM
+REM CARGO_TARGET_DIR is pinned to the project's own target/ dir so a global
+REM cargo target-dir setting cannot silently redirect the output elsewhere.
+
+set "CARGO_TARGET_DIR=%~dp0target"
 
 where cargo >nul 2>nul
 if errorlevel 1 (
@@ -16,10 +21,23 @@ if errorlevel 1 (
     exit /b 1
 )
 
-if exist "target\release\logix.exe" (
-    echo.
-    echo Built: target\release\logix.exe
-) else (
-    echo WARNING: build reported success but target\release\logix.exe was not found.
+set "EXE=%CARGO_TARGET_DIR%\release\logix.exe"
+if not exist "%EXE%" (
+    echo BUILD FAILED: expected output not found: %EXE%
     exit /b 1
+)
+echo.
+echo Built: %EXE%
+
+REM Bundle the demo circuits next to the exe.
+if exist "%~dp0demos" (
+    if not exist "%CARGO_TARGET_DIR%\release\demos" (
+        mkdir "%CARGO_TARGET_DIR%\release\demos" >nul 2>nul
+    )
+    xcopy "%~dp0demos" "%CARGO_TARGET_DIR%\release\demos\" /E /I /Y >nul
+    if errorlevel 1 (
+        echo WARNING: could not copy demos\ next to the exe.
+        exit /b 1
+    )
+    echo Demos: %CARGO_TARGET_DIR%\release\demos\
 )
