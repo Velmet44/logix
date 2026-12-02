@@ -1,0 +1,233 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Input",
+   "x": 80,
+   "y": 120,
+   "state": true
+  },
+  "2": {
+   "id": 2,
+   "kind": "Input",
+   "x": 80,
+   "y": 240,
+   "state": false
+  },
+  "3": {
+   "id": 3,
+   "kind": "Ic",
+   "x": 340,
+   "y": 140,
+   "state": false,
+   "ic": {
+    "name": "HALF-ADDER",
+    "description": "A+B -> SUM (XOR) and CARRY (AND), compiled with MAKE IC",
+    "input_ids": [
+     1,
+     2
+    ],
+    "output_ids": [
+     5,
+     6
+    ],
+    "input_labels": [
+     "I1",
+     "I2"
+    ],
+    "output_labels": [
+     "O1",
+     "O2"
+    ],
+    "inner": {
+     "components": {
+      "1": {
+       "id": 1,
+       "kind": "Input",
+       "x": 0,
+       "y": 0,
+       "state": false
+      },
+      "2": {
+       "id": 2,
+       "kind": "Input",
+       "x": 0,
+       "y": 80,
+       "state": false
+      },
+      "3": {
+       "id": 3,
+       "kind": "Xor",
+       "x": 200,
+       "y": 20,
+       "state": false
+      },
+      "4": {
+       "id": 4,
+       "kind": "And",
+       "x": 200,
+       "y": 120,
+       "state": false
+      },
+      "5": {
+       "id": 5,
+       "kind": "Led",
+       "x": 380,
+       "y": 20,
+       "state": false
+      },
+      "6": {
+       "id": 6,
+       "kind": "Led",
+       "x": 380,
+       "y": 120,
+       "state": false
+      }
+     },
+     "wires": [
+      {
+       "from": {
+        "comp": 1,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 3,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 2,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 3,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 1,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 4,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 2,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 4,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 3,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 5,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 4,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 6,
+        "side": "In",
+        "ix": 0
+       }
+      }
+     ],
+     "next_id": 7,
+     "tick": 0
+    }
+   }
+  },
+  "4": {
+   "id": 4,
+   "kind": "Led",
+   "x": 640,
+   "y": 140,
+   "state": false
+  },
+  "5": {
+   "id": 5,
+   "kind": "Led",
+   "x": 640,
+   "y": 260,
+   "state": false
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 3,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 3,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 1
+   },
+   "to": {
+    "comp": 5,
+    "side": "In",
+    "ix": 0
+   }
+  }
+ ],
+ "next_id": 6,
+ "tick": 0
+}

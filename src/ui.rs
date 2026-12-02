@@ -93,12 +93,24 @@ enum ButtonStyle {
 }
 
 impl LogixApp {
-    pub fn new(demo: bool, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(demo: bool, open_file: Option<std::path::PathBuf>, window: &mut Window, cx: &mut Context<Self>) -> Self {
         let focus_handle = cx.focus_handle();
         let canvas_bounds: Rc<RefCell<Option<Bounds<Pixels>>>> = Rc::new(RefCell::new(None));
 
-        // Startup circuit: --demo flag wins, then a restored autosave, else empty.
-        let (circuit, status) = if demo {
+        // Startup circuit: an explicit file wins, then --demo, then autosave.
+        let (circuit, status) = if let Some(path) = open_file {
+            match std::fs::read_to_string(&path)
+                .map_err(|e| e.to_string())
+                .and_then(|s| serde_json::from_str::<Circuit>(&s).map_err(|e| e.to_string()))
+            {
+                Ok(mut loaded) => {
+                    loaded.rebuild_sim_state();
+                    loaded.settle(1);
+                    (loaded, format!("Opened {}", path.display()).into())
+                }
+                Err(e) => (Circuit::empty(), format!("Couldn't open file: {e}").into()),
+            }
+        } else if demo {
             (Circuit::demo(), "Demo circuit loaded (half adder + blinker)".into())
         } else if let Ok(json) = std::fs::read_to_string(autosave_path()) {
             match serde_json::from_str::<Circuit>(&json) {
@@ -232,6 +244,7 @@ impl LogixApp {
 
     /// Persist the circuit to disk if it changed since the last write.
     fn autosave(&mut self) {
+        self.circuit.sync_frame_data();
         let json = serde_json::to_string(&self.circuit).unwrap_or_default();
         if !json.is_empty() && json != self.autosave_json {
             let path = autosave_path();
@@ -953,6 +966,7 @@ impl LogixApp {
                 p
             });
             let json = match this.update(cx, |a, _| {
+                a.circuit.sync_frame_data();
                 serde_json::to_string_pretty(&a.circuit).unwrap_or_else(|_| "{}".into())
             }) {
                 Ok(j) => j,

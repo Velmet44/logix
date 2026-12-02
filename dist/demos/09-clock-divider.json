@@ -1,0 +1,694 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Clock",
+   "x": 80,
+   "y": 400,
+   "state": false,
+   "period_ms": 1000,
+   "period_us": 1000000
+  },
+  "2": {
+   "id": 2,
+   "kind": "Not",
+   "x": 210,
+   "y": 520,
+   "state": false
+  },
+  "3": {
+   "id": 3,
+   "kind": "Not",
+   "x": 340,
+   "y": 360,
+   "state": false
+  },
+  "4": {
+   "id": 4,
+   "kind": "Nand",
+   "x": 430,
+   "y": 330,
+   "state": false
+  },
+  "5": {
+   "id": 5,
+   "kind": "Nand",
+   "x": 430,
+   "y": 430,
+   "state": false
+  },
+  "6": {
+   "id": 6,
+   "kind": "Nand",
+   "x": 550,
+   "y": 320,
+   "state": false
+  },
+  "7": {
+   "id": 7,
+   "kind": "Nand",
+   "x": 550,
+   "y": 440,
+   "state": false
+  },
+  "8": {
+   "id": 8,
+   "kind": "Not",
+   "x": 660,
+   "y": 360,
+   "state": false
+  },
+  "9": {
+   "id": 9,
+   "kind": "Nand",
+   "x": 750,
+   "y": 330,
+   "state": false
+  },
+  "10": {
+   "id": 10,
+   "kind": "Nand",
+   "x": 750,
+   "y": 430,
+   "state": false
+  },
+  "11": {
+   "id": 11,
+   "kind": "Nand",
+   "x": 870,
+   "y": 320,
+   "state": false
+  },
+  "12": {
+   "id": 12,
+   "kind": "Nand",
+   "x": 870,
+   "y": 440,
+   "state": false
+  },
+  "13": {
+   "id": 13,
+   "kind": "Led",
+   "x": 980,
+   "y": 380,
+   "state": false
+  },
+  "14": {
+   "id": 14,
+   "kind": "Not",
+   "x": 1120,
+   "y": 360,
+   "state": false
+  },
+  "15": {
+   "id": 15,
+   "kind": "Nand",
+   "x": 1210,
+   "y": 330,
+   "state": false
+  },
+  "16": {
+   "id": 16,
+   "kind": "Nand",
+   "x": 1210,
+   "y": 430,
+   "state": false
+  },
+  "17": {
+   "id": 17,
+   "kind": "Nand",
+   "x": 1330,
+   "y": 320,
+   "state": false
+  },
+  "18": {
+   "id": 18,
+   "kind": "Nand",
+   "x": 1330,
+   "y": 440,
+   "state": false
+  },
+  "19": {
+   "id": 19,
+   "kind": "Not",
+   "x": 1440,
+   "y": 360,
+   "state": false
+  },
+  "20": {
+   "id": 20,
+   "kind": "Nand",
+   "x": 1530,
+   "y": 330,
+   "state": false
+  },
+  "21": {
+   "id": 21,
+   "kind": "Nand",
+   "x": 1530,
+   "y": 430,
+   "state": false
+  },
+  "22": {
+   "id": 22,
+   "kind": "Nand",
+   "x": 1650,
+   "y": 320,
+   "state": false
+  },
+  "23": {
+   "id": 23,
+   "kind": "Nand",
+   "x": 1650,
+   "y": 440,
+   "state": false
+  },
+  "24": {
+   "id": 24,
+   "kind": "Led",
+   "x": 1760,
+   "y": 380,
+   "state": false
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 2,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 5,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 7,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 6,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 5,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 6,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 8,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 10,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 12,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 11,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 10,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 12,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 11,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 12,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 6,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 8,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 6,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 9,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 9,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 10,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 9,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 11,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 12,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 3,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 12,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 12,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 3,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 12,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 5,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 4,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 6,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 11,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 13,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 14,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 16,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 18,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 17,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 16,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 18,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 17,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 18,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 19,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 21,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 23,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 22,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 21,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 23,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 22,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 23,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 17,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 19,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 17,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 20,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 20,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 21,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 20,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 22,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 23,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 14,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 23,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 15,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 12,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 14,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 12,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 15,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 15,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 16,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 15,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 17,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 22,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 24,
+    "side": "In",
+    "ix": 0
+   }
+  }
+ ],
+ "next_id": 25,
+ "tick": 0
+}

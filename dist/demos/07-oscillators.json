@@ -1,0 +1,130 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Not",
+   "x": 220,
+   "y": 120,
+   "state": false
+  },
+  "2": {
+   "id": 2,
+   "kind": "Led",
+   "x": 420,
+   "y": 120,
+   "state": false
+  },
+  "3": {
+   "id": 3,
+   "kind": "Clock",
+   "x": 220,
+   "y": 260,
+   "state": false,
+   "period_ms": 1000,
+   "period_us": 1000000
+  },
+  "4": {
+   "id": 4,
+   "kind": "Led",
+   "x": 420,
+   "y": 260,
+   "state": false
+  },
+  "5": {
+   "id": 5,
+   "kind": "Clock",
+   "x": 220,
+   "y": 400,
+   "state": false,
+   "period_ms": 200,
+   "period_us": 200000
+  },
+  "6": {
+   "id": 6,
+   "kind": "Led",
+   "x": 420,
+   "y": 400,
+   "state": false
+  },
+  "7": {
+   "id": 7,
+   "kind": "Clock",
+   "x": 220,
+   "y": 540,
+   "state": false,
+   "period_ms": 100,
+   "period_us": 100000
+  },
+  "8": {
+   "id": 8,
+   "kind": "Led",
+   "x": 420,
+   "y": 540,
+   "state": false
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 2,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 5,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 6,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 7,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 8,
+    "side": "In",
+    "ix": 0
+   }
+  }
+ ],
+ "next_id": 9,
+ "tick": 0
+}

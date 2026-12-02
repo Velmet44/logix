@@ -1,0 +1,141 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Button",
+   "x": 80,
+   "y": 140,
+   "state": false
+  },
+  "2": {
+   "id": 2,
+   "kind": "Button",
+   "x": 80,
+   "y": 300,
+   "state": false
+  },
+  "3": {
+   "id": 3,
+   "kind": "Not",
+   "x": 220,
+   "y": 140,
+   "state": false
+  },
+  "4": {
+   "id": 4,
+   "kind": "Not",
+   "x": 220,
+   "y": 300,
+   "state": false
+  },
+  "5": {
+   "id": 5,
+   "kind": "Nand",
+   "x": 380,
+   "y": 160,
+   "state": false
+  },
+  "6": {
+   "id": 6,
+   "kind": "Nand",
+   "x": 380,
+   "y": 320,
+   "state": false
+  },
+  "7": {
+   "id": 7,
+   "kind": "Led",
+   "x": 560,
+   "y": 220,
+   "state": false
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 3,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 5,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 4,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 6,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 5,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 6,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 6,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 5,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 5,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 0
+   }
+  }
+ ],
+ "next_id": 8,
+ "tick": 0
+}

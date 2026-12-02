@@ -1,0 +1,622 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Input",
+   "x": 80,
+   "y": 80,
+   "state": false
+  },
+  "2": {
+   "id": 2,
+   "kind": "Input",
+   "x": 80,
+   "y": 160,
+   "state": true
+  },
+  "3": {
+   "id": 3,
+   "kind": "Input",
+   "x": 80,
+   "y": 240,
+   "state": false
+  },
+  "4": {
+   "id": 4,
+   "kind": "Input",
+   "x": 80,
+   "y": 320,
+   "state": false
+  },
+  "5": {
+   "id": 5,
+   "kind": "Input",
+   "x": 80,
+   "y": 460,
+   "state": true
+  },
+  "6": {
+   "id": 6,
+   "kind": "Input",
+   "x": 80,
+   "y": 540,
+   "state": false
+  },
+  "7": {
+   "id": 7,
+   "kind": "Ic",
+   "x": 340,
+   "y": 120,
+   "state": false,
+   "ic": {
+    "name": "MUX-4:1",
+    "description": "4:1 multiplexer \u2014 D0..D3 selected by S bits (S0 = LSB)",
+    "input_ids": [
+     1,
+     2,
+     3,
+     4,
+     5,
+     6
+    ],
+    "output_ids": [
+     20
+    ],
+    "input_labels": [
+     "D0",
+     "D1",
+     "D2",
+     "D3",
+     "S0",
+     "S1"
+    ],
+    "output_labels": [
+     "O1"
+    ],
+    "inner": {
+     "components": {
+      "1": {
+       "id": 1,
+       "kind": "Input",
+       "x": 20,
+       "y": 20,
+       "state": false
+      },
+      "2": {
+       "id": 2,
+       "kind": "Input",
+       "x": 20,
+       "y": 60,
+       "state": false
+      },
+      "3": {
+       "id": 3,
+       "kind": "Input",
+       "x": 20,
+       "y": 100,
+       "state": false
+      },
+      "4": {
+       "id": 4,
+       "kind": "Input",
+       "x": 20,
+       "y": 140,
+       "state": false
+      },
+      "5": {
+       "id": 5,
+       "kind": "Input",
+       "x": 20,
+       "y": 220,
+       "state": false
+      },
+      "6": {
+       "id": 6,
+       "kind": "Input",
+       "x": 20,
+       "y": 260,
+       "state": false
+      },
+      "7": {
+       "id": 7,
+       "kind": "Not",
+       "x": 100,
+       "y": 0,
+       "state": false
+      },
+      "8": {
+       "id": 8,
+       "kind": "Not",
+       "x": 100,
+       "y": 0,
+       "state": false
+      },
+      "9": {
+       "id": 9,
+       "kind": "And",
+       "x": 180,
+       "y": 20,
+       "state": false
+      },
+      "10": {
+       "id": 10,
+       "kind": "And",
+       "x": 380,
+       "y": 40,
+       "state": false
+      },
+      "11": {
+       "id": 11,
+       "kind": "And",
+       "x": 180,
+       "y": 60,
+       "state": false
+      },
+      "12": {
+       "id": 12,
+       "kind": "And",
+       "x": 380,
+       "y": 80,
+       "state": false
+      },
+      "13": {
+       "id": 13,
+       "kind": "And",
+       "x": 180,
+       "y": 100,
+       "state": false
+      },
+      "14": {
+       "id": 14,
+       "kind": "And",
+       "x": 380,
+       "y": 120,
+       "state": false
+      },
+      "15": {
+       "id": 15,
+       "kind": "And",
+       "x": 180,
+       "y": 140,
+       "state": false
+      },
+      "16": {
+       "id": 16,
+       "kind": "And",
+       "x": 380,
+       "y": 160,
+       "state": false
+      },
+      "17": {
+       "id": 17,
+       "kind": "Or",
+       "x": 520,
+       "y": 20,
+       "state": false
+      },
+      "18": {
+       "id": 18,
+       "kind": "Or",
+       "x": 600,
+       "y": 20,
+       "state": false
+      },
+      "19": {
+       "id": 19,
+       "kind": "Or",
+       "x": 680,
+       "y": 20,
+       "state": false
+      },
+      "20": {
+       "id": 20,
+       "kind": "Led",
+       "x": 760,
+       "y": 20,
+       "state": false
+      }
+     },
+     "wires": [
+      {
+       "from": {
+        "comp": 5,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 7,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 6,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 8,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 7,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 9,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 8,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 9,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 1,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 10,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 9,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 10,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 5,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 11,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 8,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 11,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 2,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 12,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 11,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 12,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 7,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 13,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 6,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 13,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 3,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 14,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 13,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 14,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 5,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 15,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 6,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 15,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 4,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 16,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 15,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 16,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 10,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 17,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 12,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 17,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 17,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 18,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 14,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 18,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 18,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 19,
+        "side": "In",
+        "ix": 0
+       }
+      },
+      {
+       "from": {
+        "comp": 16,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 19,
+        "side": "In",
+        "ix": 1
+       }
+      },
+      {
+       "from": {
+        "comp": 19,
+        "side": "Out",
+        "ix": 0
+       },
+       "to": {
+        "comp": 20,
+        "side": "In",
+        "ix": 0
+       }
+      }
+     ],
+     "next_id": 21,
+     "tick": 0
+    }
+   }
+  },
+  "8": {
+   "id": 8,
+   "kind": "Led",
+   "x": 700,
+   "y": 180,
+   "state": false
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 2
+   }
+  },
+  {
+   "from": {
+    "comp": 4,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 3
+   }
+  },
+  {
+   "from": {
+    "comp": 5,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 4
+   }
+  },
+  {
+   "from": {
+    "comp": 6,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 7,
+    "side": "In",
+    "ix": 5
+   }
+  },
+  {
+   "from": {
+    "comp": 7,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 8,
+    "side": "In",
+    "ix": 0
+   }
+  }
+ ],
+ "next_id": 9,
+ "tick": 0
+}

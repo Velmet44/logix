@@ -219,6 +219,9 @@ pub struct Component {
     /// For Kind::Matrix: the persistent framebuffer, row-major (y*W + x).
     #[serde(skip)]
     pub frame: Vec<bool>,
+    /// For Kind::Matrix: compact serialization of the framebuffer ('0'/'1').
+    #[serde(default)]
+    pub frame_data: String,
 }
 
 fn default_mx() -> u32 {
@@ -575,6 +578,7 @@ impl Circuit {
             mx_w: 8,
             mx_h: 8,
             frame: Vec::new(),
+            frame_data: String::new(),
         };
         self.components.insert(id, comp);
         id
@@ -610,6 +614,7 @@ impl Circuit {
             mx_w: 8,
             mx_h: 8,
             frame: Vec::new(),
+            frame_data: String::new(),
         };
         self.components.insert(id, comp);
         id
@@ -784,6 +789,16 @@ impl Circuit {
         }
     }
 
+    /// Encode live matrix framebuffers into their compact serialized form.
+    /// Call before serializing the circuit.
+    pub fn sync_frame_data(&mut self) {
+        for c in self.components.values_mut() {
+            if c.kind == Kind::Matrix {
+                c.frame_data = c.frame.iter().map(|&b| if b { '1' } else { '0' }).collect();
+            }
+        }
+    }
+
     /// Rebuild transient simulation state after loading from disk.
     pub fn rebuild_sim_state(&mut self) {
         for c in self.components.values_mut() {
@@ -804,7 +819,13 @@ impl Circuit {
                 c.outs.clear();
                 c.out = if c.kind.is_stateful() { c.state } else { false };
                 if c.kind == Kind::Matrix {
-                    c.frame = vec![false; (c.mx_w as usize) * (c.mx_h as usize)];
+                    let n = (c.mx_w as usize) * (c.mx_h as usize);
+                    c.frame = vec![false; n];
+                    if c.frame_data.len() == n {
+                        for (i, ch) in c.frame_data.chars().enumerate() {
+                            c.frame[i] = ch == '1';
+                        }
+                    }
                 }
             }
         }

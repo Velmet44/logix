@@ -26,7 +26,13 @@ actions!(
 );
 
 pub fn main() {
-    let demo = std::env::args().any(|a| a == "--demo");
+    let args: Vec<String> = std::env::args().collect();
+    let demo = args.iter().any(|a| a == "--demo");
+    let open_file: Option<std::path::PathBuf> = args
+        .iter()
+        .filter(|a| a.ends_with(".json") && !a.starts_with('-'))
+        .next()
+        .map(std::path::PathBuf::from);
     Application::new().run(move |cx| {
         cx.bind_keys([
             KeyBinding::new("backspace", DeleteSelection, Some("Logix")),
@@ -51,7 +57,7 @@ pub fn main() {
                 window_min_size: Some(size(px(960.), px(640.))),
                 ..Default::default()
             },
-            |window, cx| cx.new(|cx| LogixApp::new(demo, window, cx)),
+            |window, cx| cx.new(|cx| LogixApp::new(demo, open_file, window, cx)),
         )
         .unwrap();
 

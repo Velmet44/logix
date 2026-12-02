@@ -1,0 +1,170 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Matrix",
+   "x": 480,
+   "y": 140,
+   "state": false,
+   "mx_w": 8,
+   "mx_h": 8,
+   "frame_data": "0110011011111111111111111111111101111110001111000001100000000000"
+  },
+  "2": {
+   "id": 2,
+   "kind": "Input",
+   "x": 80,
+   "y": 90,
+   "state": false
+  },
+  "3": {
+   "id": 3,
+   "kind": "Input",
+   "x": 80,
+   "y": 136,
+   "state": false
+  },
+  "4": {
+   "id": 4,
+   "kind": "Input",
+   "x": 80,
+   "y": 182,
+   "state": false
+  },
+  "5": {
+   "id": 5,
+   "kind": "Input",
+   "x": 80,
+   "y": 228,
+   "state": false
+  },
+  "6": {
+   "id": 6,
+   "kind": "Input",
+   "x": 80,
+   "y": 274,
+   "state": false
+  },
+  "7": {
+   "id": 7,
+   "kind": "Input",
+   "x": 80,
+   "y": 320,
+   "state": false
+  },
+  "8": {
+   "id": 8,
+   "kind": "Input",
+   "x": 80,
+   "y": 420,
+   "state": false
+  },
+  "9": {
+   "id": 9,
+   "kind": "Button",
+   "x": 80,
+   "y": 500,
+   "state": false
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 4,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 2
+   }
+  },
+  {
+   "from": {
+    "comp": 5,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 3
+   }
+  },
+  {
+   "from": {
+    "comp": 6,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 4
+   }
+  },
+  {
+   "from": {
+    "comp": 7,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 5
+   }
+  },
+  {
+   "from": {
+    "comp": 8,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 6
+   }
+  },
+  {
+   "from": {
+    "comp": 9,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 7
+   }
+  }
+ ],
+ "next_id": 10,
+ "tick": 0
+}

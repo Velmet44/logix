@@ -1,0 +1,91 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Seg",
+   "x": 460,
+   "y": 140,
+   "state": false
+  },
+  "2": {
+   "id": 2,
+   "kind": "Input",
+   "x": 80,
+   "y": 90,
+   "state": false
+  },
+  "3": {
+   "id": 3,
+   "kind": "Input",
+   "x": 80,
+   "y": 160,
+   "state": true
+  },
+  "4": {
+   "id": 4,
+   "kind": "Input",
+   "x": 80,
+   "y": 230,
+   "state": true
+  },
+  "5": {
+   "id": 5,
+   "kind": "Input",
+   "x": 80,
+   "y": 300,
+   "state": false
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 4,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 2
+   }
+  },
+  {
+   "from": {
+    "comp": 5,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 1,
+    "side": "In",
+    "ix": 3
+   }
+  }
+ ],
+ "next_id": 6,
+ "tick": 0
+}

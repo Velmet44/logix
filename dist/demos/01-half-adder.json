@@ -1,0 +1,122 @@
+{
+ "components": {
+  "1": {
+   "id": 1,
+   "kind": "Input",
+   "x": 80,
+   "y": 120,
+   "state": true
+  },
+  "2": {
+   "id": 2,
+   "kind": "Input",
+   "x": 80,
+   "y": 240,
+   "state": false
+  },
+  "3": {
+   "id": 3,
+   "kind": "And",
+   "x": 320,
+   "y": 120,
+   "state": false
+  },
+  "4": {
+   "id": 4,
+   "kind": "Xor",
+   "x": 320,
+   "y": 260,
+   "state": false
+  },
+  "5": {
+   "id": 5,
+   "kind": "Led",
+   "x": 540,
+   "y": 130,
+   "state": false
+  },
+  "6": {
+   "id": 6,
+   "kind": "Led",
+   "x": 540,
+   "y": 270,
+   "state": false
+  }
+ },
+ "wires": [
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 3,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 3,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 3,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 5,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 1,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 0
+   }
+  },
+  {
+   "from": {
+    "comp": 2,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 4,
+    "side": "In",
+    "ix": 1
+   }
+  },
+  {
+   "from": {
+    "comp": 4,
+    "side": "Out",
+    "ix": 0
+   },
+   "to": {
+    "comp": 6,
+    "side": "In",
+    "ix": 0
+   }
+  }
+ ],
+ "next_id": 7,
+ "tick": 0
+}
