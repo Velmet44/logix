@@ -19,6 +19,7 @@ actions!(
         SaveCircuit,
         LoadCircuit,
         ToggleRun,
+        StepOnce,
         ClearCircuit,
         LoadDemo,
         CycleSpeed,
@@ -28,7 +29,15 @@ actions!(
         CutSelection,
         PasteSelection,
         SelectAll,
-        ConvertSelection
+        ConvertSelection,
+        UndoEdit,
+        RedoEdit,
+        TogglePalette,
+        ExportSvg,
+        ImportLic,
+        ExportLic,
+        OpenShortcuts,
+        OpenSettings
     ]
 );
 
@@ -48,6 +57,8 @@ pub fn main() {
             KeyBinding::new("ctrl-s", SaveCircuit, Some("Logix")),
             KeyBinding::new("ctrl-o", LoadCircuit, Some("Logix")),
             KeyBinding::new("space", ToggleRun, Some("Logix")),
+            KeyBinding::new("n", StepOnce, Some("Logix")),
+            KeyBinding::new("ctrl-space", StepOnce, Some("Logix")),
             KeyBinding::new("ctrl-d", LoadDemo, Some("Logix")),
             KeyBinding::new("d", DuplicateSelection, Some("Logix")),
             KeyBinding::new("ctrl-c", CopySelection, Some("Logix")),
@@ -58,6 +69,13 @@ pub fn main() {
             KeyBinding::new("t", CycleSpeed, Some("Logix")),
             KeyBinding::new("shift-t", CycleTurbo, Some("Logix")),
             KeyBinding::new("ctrl-shift-c", ClearCircuit, Some("Logix")),
+            KeyBinding::new("ctrl-z", UndoEdit, Some("Logix")),
+            KeyBinding::new("ctrl-y", RedoEdit, Some("Logix")),
+            KeyBinding::new("ctrl-shift-z", RedoEdit, Some("Logix")),
+            KeyBinding::new("ctrl-k", TogglePalette, Some("Logix")),
+            KeyBinding::new("ctrl-e", ExportSvg, Some("Logix")),
+            KeyBinding::new("f1", OpenShortcuts, Some("Logix")),
+            KeyBinding::new("ctrl-,", OpenSettings, Some("Logix")),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);

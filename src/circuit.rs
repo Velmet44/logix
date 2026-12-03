@@ -995,6 +995,160 @@ impl Circuit {
     }
 }
 
+/// Escape a string for SVG/XML text content.
+fn svg_escape(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    for c in s.chars() {
+        match c {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Export a circuit as a standalone SVG schematic.
+///
+/// Pure and file-system free so it is cheaply testable. Components become
+/// rounded rects with labels, wires become cubic curves coloured by live
+/// signal value (green = high, slate = low). The viewBox is the tight
+/// bounding box of all components plus padding.
+pub fn circuit_to_svg(c: &Circuit) -> String {
+    let pad = 24.0;
+    let (mut min_x, mut min_y, mut max_x, mut max_y) =
+        (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for comp in c.components.values() {
+        let (w, h) = comp.size();
+        min_x = min_x.min(comp.x);
+        min_y = min_y.min(comp.y);
+        max_x = max_x.max(comp.x + w);
+        max_y = max_y.max(comp.y + h);
+    }
+    if c.components.is_empty() {
+        min_x = 0.0;
+        min_y = 0.0;
+        max_x = 320.0;
+        max_y = 200.0;
+    }
+    min_x -= pad;
+    min_y -= pad;
+    max_x += pad;
+    max_y += pad;
+    let vw = (max_x - min_x).max(1.0);
+    let vh = (max_y - min_y).max(1.0);
+
+    let mut s = String::new();
+    s.push_str(&format!(
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"{:.1} {:.1} {:.1} {:.1}\" width=\"{:.0}\" height=\"{:.0}\" role=\"img\">\n",
+        min_x, min_y, vw, vh, vw, vh
+    ));
+    s.push_str("<rect x=\"");
+    s.push_str(&format!("{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" fill=\"#0d1117\"/>\n", min_x, min_y, vw, vh));
+    s.push_str(&format!(
+        "<title>Logix circuit — {} components, {} wires</title>\n",
+        c.components.len(),
+        c.wires.len()
+    ));
+    // Wires under components.
+    for w in &c.wires {
+        let (Some(fc), Some(tc)) = (c.components.get(&w.from.comp), c.components.get(&w.to.comp)) else {
+            continue;
+        };
+        let (fx, fy) = fc.pin_at(PinSide::Out, w.from.ix);
+        let (tx, ty) = tc.pin_at(PinSide::In, w.to.ix);
+        let x0 = fc.x + fx;
+        let y0 = fc.y + fy;
+        let x1 = tc.x + tx;
+        let y1 = tc.y + ty;
+        let hi = match (&fc.ic, w.from.side) {
+            (Some(_), PinSide::Out) => fc.outs.get(w.from.ix).copied().unwrap_or(false),
+            _ => fc.out,
+        };
+        let dx = ((x1 - x0) * 0.45).max(24.0);
+        let color = if hi { "#4ade80" } else { "#526180" };
+        s.push_str(&format!(
+            "<path d=\"M {:.1} {:.1} C {:.1} {:.1}, {:.1} {:.1}, {:.1} {:.1}\" fill=\"none\" stroke=\"{}\" stroke-width=\"2.5\" stroke-linecap=\"round\"/>\n",
+            x0, y0, x0 + dx, y0, x1 - dx, y1, x1, y1, color
+        ));
+        s.push_str(&format!(
+            "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"3\" fill=\"{}\"/>\n",
+            x1, y1, color
+        ));
+    }
+    // Components.
+    let mut ids: Vec<CompId> = c.components.keys().copied().collect();
+    ids.sort_unstable();
+    for id in ids {
+        let comp = &c.components[&id];
+        let (w, h) = comp.size();
+        let label = svg_escape(&comp.label());
+        let sub = match comp.kind {
+            Kind::Input | Kind::Button | Kind::Clock => {
+                if comp.out { "1" } else { "0" }
+            }
+            Kind::Led => {
+                if comp.inputs.first().copied().unwrap_or(false) {
+                    "1"
+                } else {
+                    "0"
+                }
+            }
+            _ => "",
+        };
+        s.push_str(&format!(
+            "<g><rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"8\" fill=\"#161b22\" stroke=\"#2b3446\" stroke-width=\"1.5\"/>\n",
+            comp.x, comp.y, w, h
+        ));
+        s.push_str(&format!(
+            "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"bold\" fill=\"#e6edf3\" text-anchor=\"middle\">{}</text>\n",
+            comp.x + w / 2.0,
+            comp.y + 20.0,
+            label
+        ));
+        if !sub.is_empty() {
+            let fill = if sub == "1" { "#4ade80" } else { "#8b949e" };
+            s.push_str(&format!(
+                "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"11\" fill=\"{}\" text-anchor=\"middle\">{}</text>\n",
+                comp.x + w / 2.0,
+                comp.y + h - 10.0,
+                fill,
+                sub
+            ));
+        }
+        // Pins.
+        for ix in 0..comp.num_inputs() {
+            let (ox, oy) = comp.pin_at(PinSide::In, ix);
+            let v = comp.inputs.get(ix).copied().unwrap_or(false);
+            s.push_str(&format!(
+                "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"4\" fill=\"{}\" stroke=\"#0d1117\" stroke-width=\"1\"/>\n",
+                comp.x + ox,
+                comp.y + oy,
+                if v { "#4ade80" } else { "#30363d" }
+            ));
+        }
+        for ix in 0..comp.num_outputs() {
+            let (ox, oy) = comp.pin_at(PinSide::Out, ix);
+            let v = match &comp.ic {
+                Some(_) => comp.outs.get(ix).copied().unwrap_or(false),
+                None => comp.out,
+            };
+            s.push_str(&format!(
+                "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"4\" fill=\"{}\" stroke=\"#0d1117\" stroke-width=\"1\"/>\n",
+                comp.x + ox,
+                comp.y + oy,
+                if v { "#4ade80" } else { "#30363d" }
+            ));
+        }
+        s.push_str("</g>\n");
+    }
+    s.push_str("</svg>\n");
+    s
+}
+
 /// A copy/paste payload: components plus the wires internal to the selection.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClipboardPayload {
@@ -1073,6 +1227,28 @@ mod tests {
         c.connect(out_pin(a), in_pin(led, 0)).unwrap();
         c.remove_comp(a);
         assert!(c.wires.is_empty());
+    }
+
+    #[test]
+    fn svg_export_contains_schematic() {
+        let mut c = Circuit::empty();
+        let a = c.add(Kind::Input, 10., 20.);
+        let g = c.add(Kind::Not, 200., 20.);
+        let led = c.add(Kind::Led, 400., 20.);
+        c.connect(out_pin(a), in_pin(g, 0)).unwrap();
+        c.connect(out_pin(g), in_pin(led, 0)).unwrap();
+        c.toggle_input(a);
+        c.settle(3);
+        let svg = circuit_to_svg(&c);
+        assert!(svg.starts_with("<svg"), "must be an SVG document");
+        assert!(svg.contains("INPUT"), "component label present");
+        assert!(svg.contains("NOT"), "gate label present");
+        assert!(svg.contains("#4ade80"), "live high signal colour present");
+        assert!(svg.contains("viewBox"), "scalable viewBox present");
+        // Empty circuit still yields valid SVG.
+        let empty = circuit_to_svg(&Circuit::empty());
+        assert!(empty.contains("<svg"));
+        assert!(empty.contains("0 components"));
     }
 
     #[test]

@@ -15,8 +15,9 @@ use crate::circuit::{compile_ic, ic_size, ic_pin_pos};
 use crate::project::{self, DocKind, IcEntry, Library, Project, Session};
 use crate::{
     CancelPending, ClearCircuit, ConvertSelection, CopySelection, CutSelection, CycleSpeed,
-    CycleTurbo, DeleteSelection, DuplicateSelection, LoadCircuit, LoadDemo, PasteSelection,
-    SaveCircuit, SelectAll, ToggleRun,
+    CycleTurbo, DeleteSelection, DuplicateSelection, ExportLic, ExportSvg, ImportLic, LoadCircuit,
+    LoadDemo, OpenSettings, OpenShortcuts, PasteSelection, RedoEdit, SaveCircuit, SelectAll,
+    StepOnce, TogglePalette, ToggleRun, UndoEdit,
 };
 use crate::theme::*;
 
@@ -255,6 +256,76 @@ pub enum PromptAction {
     RenameFile { from: PathBuf },
 }
 
+/// Command-palette state: live query + highlighted row.
+#[derive(Clone, Debug, Default)]
+pub struct PaletteState {
+    pub query: String,
+    pub selected: usize,
+}
+
+/// One runnable palette row. `action` is applied on confirm.
+#[derive(Clone, Debug)]
+pub struct PaletteEntry {
+    pub label: String,
+    pub hint: String,
+    pub action: MenuAction,
+}
+
+/// Case-insensitive subsequence score for the command palette.
+///
+/// Returns `Some(score)` when every char of `query` appears in order in
+/// `target`; lower scores rank earlier (prefix + contiguous bonus).
+/// Pure and tested.
+pub fn palette_match_score(query: &str, target: &str) -> Option<usize> {
+    let q = query.trim().to_lowercase();
+    if q.is_empty() {
+        return Some(0);
+    }
+    let t = target.to_lowercase();
+    let mut ti = 0usize;
+    let mut score = 0usize;
+    let mut last_hit: Option<usize> = None;
+    for qc in q.chars() {
+        let mut found = None;
+        for (i, tc) in t.chars().enumerate().skip(ti) {
+            if tc == qc {
+                found = Some(i);
+                break;
+            }
+        }
+        match found {
+            Some(i) => {
+                // Prefer early + contiguous matches.
+                score += i;
+                if let Some(prev) = last_hit {
+                    if i != prev + 1 {
+                        score += 5;
+                    }
+                } else if i != 0 {
+                    score += i;
+                }
+                last_hit = Some(i);
+                ti = i + 1;
+            }
+            None => return None,
+        }
+    }
+    Some(score)
+}
+
+/// Filter palette entries by query, best matches first. Pure (tested).
+pub fn palette_filter<'a>(query: &str, entries: &'a [PaletteEntry]) -> Vec<&'a PaletteEntry> {
+    let mut scored: Vec<(usize, &PaletteEntry)> = entries
+        .iter()
+        .filter_map(|e| {
+            let hay = format!("{} {}", e.label, e.hint);
+            palette_match_score(query, &hay).map(|s| (s, e))
+        })
+        .collect();
+    scored.sort_by_key(|(s, _)| *s);
+    scored.into_iter().map(|(_, e)| e).collect()
+}
+
 struct MenuItem {
     label: String,
     hint: Option<String>,
@@ -263,7 +334,7 @@ struct MenuItem {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum MenuAction {
+pub(crate) enum MenuAction {
     NewProject,
     NewCircuit,
     NewIc,
@@ -275,6 +346,9 @@ enum MenuAction {
     SaveAll,
     ImportLpr,
     ExportLpr,
+    ExportSvg,
+    ImportLic,
+    ExportLic,
     CloseTab,
     CloseProject,
     Delete,
@@ -284,11 +358,15 @@ enum MenuAction {
     Paste,
     SelectAll,
     Convert,
+    Undo,
+    Redo,
+    Palette,
     ZoomIn,
     ZoomOut,
     Zoom11,
     Fit,
     ToggleGrid,
+    StepOnce,
     ToggleRun,
     CycleSpeed,
     CycleTurbo,
@@ -299,6 +377,7 @@ enum MenuAction {
     RefreshLibraries,
     About,
     Shortcuts,
+    Settings,
 }
 
 pub struct LogixApp {
@@ -378,6 +457,22 @@ pub struct LogixApp {
     add_offset: usize,
     last_notify: std::time::Instant,
     autosave_json: String,
+    /// Undo/redo stacks for the active document (circuit snapshots).
+    /// Cleared on tab switch; capped at 100 entries.
+    undo_stack: Vec<Circuit>,
+    redo_stack: Vec<Circuit>,
+    /// Command-palette overlay, if open.
+    palette: Option<PaletteState>,
+    /// Shortcuts overlay, if open.
+    shortcuts_open: bool,
+    /// Settings overlay, if open.
+    settings_open: bool,
+    /// Explicit crash-recovery prompt (autosave found at startup).
+    recovery_pending: bool,
+    /// When false, placements and drags use raw coordinates.
+    snap_enabled: bool,
+    /// When false, the background autosave loop is skipped.
+    autosave_enabled: bool,
 }
 
 fn home_dir() -> Option<std::path::PathBuf> {
@@ -423,6 +518,8 @@ struct DragState {
     down: Point<Pixels>,
     /// Canvas-space top-left of each dragged component at press time.
     origins: std::collections::HashMap<CompId, Point<Pixels>>,
+    /// True once the pre-drag snapshot has been pushed (first real move).
+    undo_committed: bool,
 }
 
 /// Normalize two canvas corners into (min_x, min_y, max_x, max_y).
@@ -485,6 +582,7 @@ impl LogixApp {
 
         window.focus(&focus_handle);
 
+        let cfg = project::load_config();
         let mut app = LogixApp {
             circuit: Circuit::empty(),
             tabs: vec![DocTab::home()],
@@ -495,7 +593,7 @@ impl LogixApp {
             open_menu: None,
             confirm: None,
             prompt: None,
-            show_grid: true,
+            show_grid: cfg.show_grid,
             rail: RailTab::Explorer,
             rail_collapsed: false,
             comp_search: String::new(),
@@ -527,8 +625,8 @@ impl LogixApp {
             panning_start_pan: point(px(0.), px(0.)),
             pan: point(px(0.), px(0.)),
             running: true,
-            tick_ms: 80,
-            speed_mult: 1,
+            tick_ms: cfg.tick_ms.max(1),
+            speed_mult: cfg.speed_mult.max(1),
             instant: false,
             zoom,
             library: Vec::new(),
@@ -540,6 +638,14 @@ impl LogixApp {
             add_offset: 0,
             last_notify: std::time::Instant::now(),
             autosave_json: String::new(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            palette: None,
+            shortcuts_open: false,
+            settings_open: false,
+            recovery_pending: false,
+            snap_enabled: cfg.snap_enabled,
+            autosave_enabled: cfg.autosave_enabled,
         };
         app.refresh_library();
 
@@ -578,16 +684,16 @@ impl LogixApp {
                 app.tabs[1].dirty = false;
                 app.status = "Demo circuit loaded (half adder + blinker)".into();
             } else if PathBuf::from(autosave_path()).exists() {
-                match project::load_circuit_doc(&PathBuf::from(autosave_path())) {
-                    Ok(doc) if !doc.circuit.components.is_empty() => {
-                        app.tabs.push(DocTab::scratch("Restored", doc.circuit));
-                        app.switch_tab(1, cx);
-                        app.status = "Restored your last session — DEMO loads the sample circuit".into();
-                    }
-                    _ => {
-                        app.status = "Ready — open a project or press DEMO for a sample".into();
-                        cx.notify();
-                    }
+                // Explicit crash-recovery: don't silently restore; ask first.
+                let has_content = std::fs::read_to_string(autosave_path())
+                    .map(|s| !s.trim().is_empty())
+                    .unwrap_or(false);
+                if has_content {
+                    app.recovery_pending = true;
+                    app.status = "Previous autosave found — restore or discard?".into();
+                } else {
+                    app.status = "Ready — open a project or press DEMO for a sample".into();
+                    cx.notify();
                 }
             } else {
                 app.status = "Ready — open a project or press DEMO for a sample".into();
@@ -770,7 +876,7 @@ impl LogixApp {
 
     /// Persist the circuit to disk if it changed since the last write.
     fn autosave(&mut self) {
-        if self.is_home() {
+        if self.is_home() || !self.autosave_enabled {
             return;
         }
         self.circuit.sync_frame_data();
@@ -784,6 +890,97 @@ impl LogixApp {
                 self.autosave_json = json;
             }
         }
+    }
+
+    /// Write the current UI preferences to `config.json`.
+    fn save_prefs(&self) {
+        project::save_config(&project::AppConfig {
+            tick_ms: self.tick_ms,
+            speed_mult: self.speed_mult,
+            show_grid: self.show_grid,
+            snap_enabled: self.snap_enabled,
+            autosave_enabled: self.autosave_enabled,
+        });
+    }
+
+    // ------------------------------------------------------------------
+    // Undo / redo (snapshot stack for the active document)
+    // ------------------------------------------------------------------
+
+    /// Snapshot cap: keeps memory bounded for large circuits.
+    const UNDO_CAP: usize = 100;
+
+    /// Push the current circuit onto the undo stack before a structural edit.
+    fn push_undo(&mut self) {
+        if self.is_home() {
+            return;
+        }
+        self.undo_stack.push(self.circuit.clone());
+        if self.undo_stack.len() > Self::UNDO_CAP {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+    }
+
+    fn do_undo(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
+        let Some(prev) = self.undo_stack.pop() else {
+            self.status = "Nothing to undo".into();
+            cx.notify();
+            return;
+        };
+        self.redo_stack.push(self.circuit.clone());
+        self.circuit = prev;
+        self.circuit.rebuild_sim_state_capped(project::MAX_IC_DEPTH);
+        self.last_sim_sig = sim_signature(&self.circuit);
+        self.selected.clear();
+        self.pending_from = None;
+        self.mark_dirty();
+        self.settle_now(cx);
+        self.status = format!("Undid edit ({} left)", self.undo_stack.len()).into();
+        cx.notify();
+    }
+
+    fn do_redo(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
+        let Some(next) = self.redo_stack.pop() else {
+            self.status = "Nothing to redo".into();
+            cx.notify();
+            return;
+        };
+        self.undo_stack.push(self.circuit.clone());
+        if self.undo_stack.len() > Self::UNDO_CAP {
+            self.undo_stack.remove(0);
+        }
+        self.circuit = next;
+        self.circuit.rebuild_sim_state_capped(project::MAX_IC_DEPTH);
+        self.last_sim_sig = sim_signature(&self.circuit);
+        self.selected.clear();
+        self.pending_from = None;
+        self.mark_dirty();
+        self.settle_now(cx);
+        self.status = "Redid edit".into();
+        cx.notify();
+    }
+
+    /// Single-step the simulation by exactly one tick (works paused or running).
+    fn do_step_once(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
+        if self.instant {
+            self.circuit.tick_instant(self.tick_ms);
+        } else {
+            self.circuit.tick(self.tick_ms);
+        }
+        self.last_sim_sig = sim_signature(&self.circuit);
+        self.store_active_tab();
+        self.status = format!("Stepped 1 tick (tick #{})", self.circuit.tick).into();
+        cx.notify();
     }
 
     // ------------------------------------------------------------------
@@ -876,6 +1073,85 @@ impl LogixApp {
         let modifier_combo = k.modifiers.control || k.modifiers.alt || k.modifiers.platform;
         let key = k.key.as_str().to_string();
 
+        // Command palette owns the keyboard while open.
+        if self.palette.is_some() {
+            match key.as_str() {
+                "escape" => {
+                    self.palette = None;
+                    cx.notify();
+                }
+                "enter" => {
+                    if let Some(entry) = self.palette_visible().into_iter().nth(
+                        self.palette.as_ref().map(|p| p.selected).unwrap_or(0),
+                    ) {
+                        self.apply_palette_entry(entry, cx);
+                    } else {
+                        self.palette = None;
+                        cx.notify();
+                    }
+                }
+                "up" | "down" => {
+                    let n = self.palette_visible().len().max(1);
+                    if let Some(p) = self.palette.as_mut() {
+                        if key.as_str() == "up" {
+                            p.selected = p.selected.checked_sub(1).unwrap_or(n - 1) % n;
+                        } else {
+                            p.selected = (p.selected + 1) % n;
+                        }
+                    }
+                    cx.notify();
+                }
+                "backspace" => {
+                    if let Some(p) = self.palette.as_mut() {
+                        p.query.pop();
+                        p.selected = 0;
+                    }
+                    cx.notify();
+                }
+                "space" => {
+                    if let Some(p) = self.palette.as_mut() {
+                        p.query.push(' ');
+                        p.selected = 0;
+                    }
+                    cx.notify();
+                }
+                _ => {
+                    if let Some(t) = typed_text(&k.key_char) {
+                        if let Some(p) = self.palette.as_mut() {
+                            p.query.push_str(t);
+                            p.selected = 0;
+                        }
+                        cx.notify();
+                    } else if key.as_str() == "tab" {
+                        // Tab cycles selection in the palette.
+                        let n = self.palette_visible().len().max(1);
+                        if let Some(p) = self.palette.as_mut() {
+                            p.selected = (p.selected + 1) % n;
+                        }
+                        cx.notify();
+                    }
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Shortcuts / settings overlays: Esc closes.
+        if self.shortcuts_open || self.settings_open {
+            if key.as_str() == "escape" {
+                self.shortcuts_open = false;
+                self.settings_open = false;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            // Let ctrl combos (e.g. Ctrl+K) still work; swallow plain typing.
+            if !modifier_combo && typed_text(&k.key_char).is_some() {
+                cx.stop_propagation();
+                return;
+            }
+        }
+
         // Unsaved-changes question: Enter = save & continue, D = discard, Esc = cancel.
         if self.confirm.is_some() {
             match key.as_str() {
@@ -959,9 +1235,16 @@ impl LogixApp {
         }
 
         // Esc closes an open menu without touching anything else.
-        if key.as_str() == "escape" && (self.open_menu.is_some() || self.context_menu.is_some()) {
+        if key.as_str() == "escape"
+            && (self.open_menu.is_some()
+                || self.context_menu.is_some()
+                || self.shortcuts_open
+                || self.settings_open)
+        {
             self.open_menu = None;
             self.context_menu = None;
+            self.shortcuts_open = false;
+            self.settings_open = false;
             cx.notify();
             cx.stop_propagation();
             return;
@@ -1236,6 +1519,7 @@ impl LogixApp {
                 max_y = max_y.max(c.y + h);
             }
         }
+        self.push_undo();
         for &id in &selected {
             self.circuit.remove_comp(id);
         }
@@ -1302,6 +1586,7 @@ impl LogixApp {
         if let Some(menu) = self.matrix_menu.take() {
             match parse_wxh(&menu.typed) {
                 Some((w, h)) => {
+                    self.push_undo();
                     self.circuit.resize_matrix(menu.id, w, h);
                     self.status = format!("Matrix resized to {}x{}", w, h).into();
                     self.mark_dirty();
@@ -1344,6 +1629,14 @@ impl LogixApp {
     }
 
     fn set_clock_period_us(&mut self, id: CompId, us: u64) {
+        if let Some(c) = self.circuit.components.get(&id) {
+            if c.kind != Kind::Clock {
+                return;
+            }
+        } else {
+            return;
+        }
+        self.push_undo();
         if let Some(c) = self.circuit.components.get_mut(&id) {
             if c.kind == Kind::Clock {
                 c.period_us = us;
@@ -1371,6 +1664,15 @@ impl LogixApp {
 
     fn snap(v: f32) -> f32 {
         (v / GRID).round() * GRID
+    }
+
+    /// Snap honoring the `snap_enabled` preference (grid snap toggle).
+    fn snap_v(&self, v: f32) -> f32 {
+        if self.snap_enabled {
+            Self::snap(v)
+        } else {
+            v
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1442,12 +1744,30 @@ impl LogixApp {
             self.last_notify = now;
         }
 
+        let need_drag_undo = match &self.dragging {
+            Some(d) => {
+                let dx = f32::from(c.x - d.down.x);
+                let dy = f32::from(c.y - d.down.y);
+                !d.undo_committed && (dx * dx + dy * dy).sqrt() >= 5. / self.zoom.max(0.1)
+            }
+            None => false,
+        };
+        if need_drag_undo {
+            self.push_undo();
+            if let Some(d) = self.dragging.as_mut() {
+                d.undo_committed = true;
+            }
+        }
         if let Some(d) = self.dragging.as_mut() {
             let dx = f32::from(c.x - d.down.x);
             let dy = f32::from(c.y - d.down.y);
+            // Commit the undo snapshot on the first real move (not a click).
+            let snap_on = self.snap_enabled;
             for (id, origin) in d.origins.clone() {
-                let nx = Self::snap(f32::from(origin.x) + dx);
-                let ny = Self::snap(f32::from(origin.y) + dy);
+                let raw_x = f32::from(origin.x) + dx;
+                let raw_y = f32::from(origin.y) + dy;
+                let nx = if snap_on { Self::snap(raw_x) } else { raw_x };
+                let ny = if snap_on { Self::snap(raw_y) } else { raw_y };
                 if let Some(comp) = self.circuit.components.get_mut(&id) {
                     comp.x = nx.clamp(-8000., 8000.);
                     comp.y = ny.clamp(-8000., 8000.);
@@ -1524,6 +1844,7 @@ impl LogixApp {
         }
         self.clipboard = Some(self.circuit.copy_selection(&self.selected));
         self.paste_count = 0;
+        self.push_undo();
         let ids: Vec<CompId> = self.selected.iter().copied().collect();
         for id in &ids {
             self.circuit.remove_comp(*id);
@@ -1553,6 +1874,7 @@ impl LogixApp {
         }
         self.paste_count += 1;
         let d = 32. * self.paste_count.min(8) as f32;
+        self.push_undo();
         let new_ids = self.circuit.paste_payload(&payload, d, d);
         self.selected = new_ids.into_iter().collect();
         project::refresh_instances(&mut self.circuit, &self.ic_lib);
@@ -1690,8 +2012,14 @@ impl LogixApp {
                             _ => (p, target),
                         };
                         if from.side == PinSide::Out && to.side == PinSide::In {
+                            let pre = self.circuit.clone();
                             match self.circuit.connect(from, to) {
                                 Ok(()) => {
+                                    self.undo_stack.push(pre);
+                                    if self.undo_stack.len() > Self::UNDO_CAP {
+                                        self.undo_stack.remove(0);
+                                    }
+                                    self.redo_stack.clear();
                                     self.pending_from = None;
                                     self.status = "Wire connected".into();
                                     self.mark_dirty();
@@ -1756,10 +2084,13 @@ impl LogixApp {
                     origins.insert(mid, point(px(m.x), px(m.y)));
                 }
             }
+            // Undo snapshot is pushed on the first real move (see
+            // canvas_mouse_move), so plain clicks don't pollute history.
             self.dragging = Some(DragState {
                 ids: self.selected.iter().copied().collect(),
                 down: c,
                 origins,
+                undo_committed: false,
             });
         }
         cx.stop_propagation();
@@ -1795,8 +2126,15 @@ impl LogixApp {
                 return;
             }
         };
+        // Snapshot BEFORE mutating so undo restores the pre-wire state.
+        let pre = self.circuit.clone();
         match self.circuit.connect(from, to) {
             Ok(()) => {
+                self.undo_stack.push(pre);
+                if self.undo_stack.len() > Self::UNDO_CAP {
+                    self.undo_stack.remove(0);
+                }
+                self.redo_stack.clear();
                 self.pending_from = None;
                 self.status = "Wire connected".into();
                 self.mark_dirty();
@@ -1815,6 +2153,7 @@ impl LogixApp {
     // ------------------------------------------------------------------
 
     fn remove_component(&mut self, id: CompId, cx: &mut Context<Self>) {
+        self.push_undo();
         self.remove_component_nosel(id, cx);
         self.selected.remove(&id);
         self.status = "Component deleted".into();
@@ -1846,11 +2185,59 @@ impl LogixApp {
         self.open_convert_dialog(cx);
     }
 
+    fn step_once(&mut self, _: &StepOnce, _w: &mut Window, cx: &mut Context<Self>) {
+        self.do_step_once(cx);
+    }
+
+    fn undo_edit(&mut self, _: &UndoEdit, _w: &mut Window, cx: &mut Context<Self>) {
+        self.do_undo(cx);
+    }
+
+    fn redo_edit(&mut self, _: &RedoEdit, _w: &mut Window, cx: &mut Context<Self>) {
+        self.do_redo(cx);
+    }
+
+    fn toggle_palette(&mut self, _: &TogglePalette, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.palette.is_some() {
+            self.palette = None;
+        } else {
+            self.palette = Some(PaletteState { query: String::new(), selected: 0 });
+            self.open_menu = None;
+            self.context_menu = None;
+        }
+        cx.notify();
+    }
+
+    fn export_svg(&mut self, _: &ExportSvg, _w: &mut Window, cx: &mut Context<Self>) {
+        self.pick_export_svg(cx);
+    }
+
+    fn import_lic(&mut self, _: &ImportLic, _w: &mut Window, cx: &mut Context<Self>) {
+        self.pick_import_lic(cx);
+    }
+
+    fn export_lic(&mut self, _: &ExportLic, _w: &mut Window, cx: &mut Context<Self>) {
+        self.pick_export_lic(cx);
+    }
+
+    fn open_shortcuts(&mut self, _: &OpenShortcuts, _w: &mut Window, cx: &mut Context<Self>) {
+        self.shortcuts_open = true;
+        cx.notify();
+    }
+
+    fn open_settings(&mut self, _: &OpenSettings, _w: &mut Window, cx: &mut Context<Self>) {
+        self.settings_open = true;
+        cx.notify();
+    }
+
     fn cancel_pending(&mut self, _: &CancelPending, _w: &mut Window, cx: &mut Context<Self>) {
         self.pending_from = None;
         self.selected.clear();
         self.marquee = None;
         self.context_menu = None;
+        self.palette = None;
+        self.shortcuts_open = false;
+        self.settings_open = false;
         cx.notify();
     }
 
@@ -1894,6 +2281,7 @@ impl LogixApp {
             .map(|p| (p + 1) % MULTS.len())
             .unwrap_or(0);
         self.speed_mult = MULTS[ix];
+        self.save_prefs();
         self.status = format!(
             "Sim turbo: \u{d7}{} ({} ticks per frame)",
             MULTS[ix], MULTS[ix]
@@ -1915,6 +2303,7 @@ impl LogixApp {
             .map(|p| (p + 1) % SPEEDS.len())
             .unwrap_or(0);
         self.tick_ms = SPEEDS[ix].1;
+        self.save_prefs();
         self.status = format!("Tick speed: {}", SPEEDS[ix].0).into();
         cx.notify();
     }
@@ -1927,6 +2316,7 @@ impl LogixApp {
         if self.is_home() {
             return;
         }
+        self.push_undo();
         self.circuit = Circuit::empty();
         self.selected.clear();
         self.pending_from = None;
@@ -1973,8 +2363,11 @@ impl LogixApp {
         let center_y = (f32::from(b.height) / 2. - f32::from(self.pan.y)) / self.zoom;
         let jitter = (self.add_offset % 5) as f32 * 24.;
         self.add_offset += 1;
-        let x = Self::snap((center_x - w / 2.).clamp(24., 4000.) + jitter - 48.);
-        let y = Self::snap((center_y - h / 2.).clamp(24., 4000.) + jitter - 48.);
+        let raw_x = (center_x - w / 2.).clamp(24., 4000.) + jitter - 48.;
+        let raw_y = (center_y - h / 2.).clamp(24., 4000.) + jitter - 48.;
+        let x = self.snap_v(raw_x);
+        let y = self.snap_v(raw_y);
+        self.push_undo();
         let id = self.circuit.add(kind, x, y);
         self.selected.clear();
         self.selected.insert(id);
@@ -2070,6 +2463,8 @@ impl LogixApp {
             self.clock_menu = None;
             self.matrix_menu = None;
             self.dialog = None;
+            self.undo_stack.clear();
+            self.redo_stack.clear();
             self.circuit.rebuild_sim_state_capped(project::MAX_IC_DEPTH);
             self.last_sim_sig = sim_signature(&self.circuit);
             cx.notify();
@@ -2085,6 +2480,7 @@ impl LogixApp {
         self.open_menu = None;
         self.search_focus = None;
         self.context_menu = None;
+        self.palette = None;
         self.dragging = None;
         self.panning_from = None;
         self.marquee = None;
@@ -2889,13 +3285,21 @@ impl LogixApp {
                 items.push(it("Save As…", "", no_home, MenuAction::SaveAs));
                 items.push(it("Save All", "", dirty_tabs, MenuAction::SaveAll));
                 items.push(sep());
+                items.push(it("Export Circuit as SVG…", "Ctrl+E", no_home, MenuAction::ExportSvg));
                 items.push(it("Import Project (.lpr)…", "", true, MenuAction::ImportLpr));
                 items.push(it("Export Project as .lpr…", "", has_project, MenuAction::ExportLpr));
+                items.push(it("Import IC (.lic)…", "", true, MenuAction::ImportLic));
+                items.push(it("Export IC (.lic)…", "", no_home, MenuAction::ExportLic));
                 items.push(sep());
                 items.push(it("Close Tab", "Ctrl+W", self.active != 0, MenuAction::CloseTab));
                 items.push(it("Close Project", "", has_project, MenuAction::CloseProject));
             }
             MenuId::Edit => {
+                items.push(it("Undo", "Ctrl+Z", !self.undo_stack.is_empty(), MenuAction::Undo));
+                items.push(it("Redo", "Ctrl+Y", !self.redo_stack.is_empty(), MenuAction::Redo));
+                items.push(sep());
+                items.push(it("Command Palette…", "Ctrl+K", true, MenuAction::Palette));
+                items.push(sep());
                 items.push(it("Delete", "Del", no_home, MenuAction::Delete));
                 items.push(it("Duplicate", "D", no_home, MenuAction::Duplicate));
                 items.push(sep());
@@ -2907,6 +3311,9 @@ impl LogixApp {
                 items.push(it("Convert Selection to IC", "C", no_home, MenuAction::Convert));
             }
             MenuId::View => {
+                items.push(it("Command Palette…", "Ctrl+K", true, MenuAction::Palette));
+                items.push(it("Settings…", "Ctrl+,", true, MenuAction::Settings));
+                items.push(sep());
                 items.push(it("Zoom In", "+", no_home, MenuAction::ZoomIn));
                 items.push(it("Zoom Out", "-", no_home, MenuAction::ZoomOut));
                 items.push(it("Zoom 1:1", "", no_home, MenuAction::Zoom11));
@@ -2927,6 +3334,7 @@ impl LogixApp {
             }
             MenuId::Simulate => {
                 items.push(it(if self.running { "Pause" } else { "Run" }, "Space", true, MenuAction::ToggleRun));
+                items.push(it("Step Once", "N", true, MenuAction::StepOnce));
                 items.push(it("Tick Speed", "T", true, MenuAction::CycleSpeed));
                 items.push(it("Sim Turbo \u{d7}N", "shift-T", true, MenuAction::CycleTurbo));
                 items.push(it(if self.instant { "✓ No-Lag Mode" } else { "No-Lag Mode" }, "", true, MenuAction::ToggleInstant));
@@ -2934,7 +3342,9 @@ impl LogixApp {
                 items.push(it("Clear Canvas", "", no_home, MenuAction::Clear));
             }
             MenuId::Help => {
-                items.push(it("Keyboard Shortcuts", "", true, MenuAction::Shortcuts));
+                items.push(it("Command Palette…", "Ctrl+K", true, MenuAction::Palette));
+                items.push(it("Keyboard Shortcuts", "F1", true, MenuAction::Shortcuts));
+                items.push(it("Settings…", "Ctrl+,", true, MenuAction::Settings));
                 items.push(it("About Logix", "", true, MenuAction::About));
             }
         }
@@ -3034,6 +3444,7 @@ impl LogixApp {
             MenuAction::Fit => self.fit_view(cx),
             MenuAction::ToggleGrid => {
                 self.show_grid = !self.show_grid;
+                self.save_prefs();
                 cx.notify();
             }
             MenuAction::ToggleRun => self.do_toggle_run(cx),
@@ -3063,10 +3474,341 @@ impl LogixApp {
                 cx.notify();
             }
             MenuAction::Shortcuts => {
-                self.status = "Space run · Del delete · D duplicate · C convert · Ctrl+S save · Ctrl+W close tab · T speed · F fit · right-drag pan · left-drag select".into();
+                self.shortcuts_open = true;
+                self.open_menu = None;
+                cx.notify();
+            }
+            MenuAction::Settings => {
+                self.settings_open = true;
+                self.open_menu = None;
+                cx.notify();
+            }
+            MenuAction::StepOnce => self.do_step_once(cx),
+            MenuAction::Undo => self.do_undo(cx),
+            MenuAction::Redo => self.do_redo(cx),
+            MenuAction::Palette => {
+                self.palette = Some(PaletteState { query: String::new(), selected: 0 });
+                self.open_menu = None;
+                cx.notify();
+            }
+            MenuAction::ExportSvg => self.pick_export_svg(cx),
+            MenuAction::ImportLic => self.pick_import_lic(cx),
+            MenuAction::ExportLic => self.pick_export_lic(cx),
+        }
+    }
+
+    // ------------------------------------------------------------------
+    // Command palette (Ctrl+K)
+    // ------------------------------------------------------------------
+
+    /// Every runnable command, for the palette + tests.
+    pub fn palette_commands() -> Vec<PaletteEntry> {
+        vec![
+            PaletteEntry { label: "Run / Pause simulation".into(), hint: "Space".into(), action: MenuAction::ToggleRun },
+            PaletteEntry { label: "Step Once (single tick)".into(), hint: "N".into(), action: MenuAction::StepOnce },
+            PaletteEntry { label: "Undo".into(), hint: "Ctrl+Z".into(), action: MenuAction::Undo },
+            PaletteEntry { label: "Redo".into(), hint: "Ctrl+Y".into(), action: MenuAction::Redo },
+            PaletteEntry { label: "Command Palette".into(), hint: "Ctrl+K".into(), action: MenuAction::Palette },
+            PaletteEntry { label: "Save".into(), hint: "Ctrl+S".into(), action: MenuAction::Save },
+            PaletteEntry { label: "Save As…".into(), hint: "".into(), action: MenuAction::SaveAs },
+            PaletteEntry { label: "Save All".into(), hint: "".into(), action: MenuAction::SaveAll },
+            PaletteEntry { label: "Open File…".into(), hint: "Ctrl+O".into(), action: MenuAction::OpenFile },
+            PaletteEntry { label: "Export Circuit as SVG…".into(), hint: "Ctrl+E".into(), action: MenuAction::ExportSvg },
+            PaletteEntry { label: "Import IC (.lic)…".into(), hint: "".into(), action: MenuAction::ImportLic },
+            PaletteEntry { label: "Export IC (.lic)…".into(), hint: "".into(), action: MenuAction::ExportLic },
+            PaletteEntry { label: "Import Project (.lpr)…".into(), hint: "".into(), action: MenuAction::ImportLpr },
+            PaletteEntry { label: "Export Project as .lpr…".into(), hint: "".into(), action: MenuAction::ExportLpr },
+            PaletteEntry { label: "Copy".into(), hint: "Ctrl+C".into(), action: MenuAction::Copy },
+            PaletteEntry { label: "Cut".into(), hint: "Ctrl+X".into(), action: MenuAction::Cut },
+            PaletteEntry { label: "Paste".into(), hint: "Ctrl+V".into(), action: MenuAction::Paste },
+            PaletteEntry { label: "Duplicate".into(), hint: "D".into(), action: MenuAction::Duplicate },
+            PaletteEntry { label: "Delete".into(), hint: "Del".into(), action: MenuAction::Delete },
+            PaletteEntry { label: "Select All".into(), hint: "Ctrl+A".into(), action: MenuAction::SelectAll },
+            PaletteEntry { label: "Convert Selection to IC".into(), hint: "C".into(), action: MenuAction::Convert },
+            PaletteEntry { label: "Tick Speed".into(), hint: "T".into(), action: MenuAction::CycleSpeed },
+            PaletteEntry { label: "Sim Turbo".into(), hint: "shift-T".into(), action: MenuAction::CycleTurbo },
+            PaletteEntry { label: "No-Lag Mode".into(), hint: "".into(), action: MenuAction::ToggleInstant },
+            PaletteEntry { label: "Fit Circuit".into(), hint: "F".into(), action: MenuAction::Fit },
+            PaletteEntry { label: "Zoom In".into(), hint: "+".into(), action: MenuAction::ZoomIn },
+            PaletteEntry { label: "Zoom Out".into(), hint: "-".into(), action: MenuAction::ZoomOut },
+            PaletteEntry { label: "Toggle Grid".into(), hint: "".into(), action: MenuAction::ToggleGrid },
+            PaletteEntry { label: "Settings…".into(), hint: "Ctrl+,".into(), action: MenuAction::Settings },
+            PaletteEntry { label: "Keyboard Shortcuts".into(), hint: "F1".into(), action: MenuAction::Shortcuts },
+            PaletteEntry { label: "About Logix".into(), hint: "".into(), action: MenuAction::About },
+            PaletteEntry { label: "Load Demo Circuit".into(), hint: "Ctrl+D".into(), action: MenuAction::LoadDemo },
+            PaletteEntry { label: "Clear Canvas".into(), hint: "".into(), action: MenuAction::Clear },
+            PaletteEntry { label: "New Project…".into(), hint: "".into(), action: MenuAction::NewProject },
+            PaletteEntry { label: "New Circuit".into(), hint: "".into(), action: MenuAction::NewCircuit },
+            PaletteEntry { label: "New IC".into(), hint: "".into(), action: MenuAction::NewIc },
+            PaletteEntry { label: "Refresh Libraries".into(), hint: "".into(), action: MenuAction::RefreshLibraries },
+        ]
+    }
+
+    fn palette_all_entries(&self) -> Vec<PaletteEntry> {
+        let mut out = Self::palette_commands();
+        for (i, k) in ALL_KINDS.iter().enumerate() {
+            out.push(PaletteEntry {
+                label: format!("Place {}", k.name()),
+                hint: "component".into(),
+                action: MenuAction::PlaceKind(i),
+            });
+        }
+        // Recent files for quick jumping (real OpenRecent indices).
+        for (i, path) in project::load_session().recent.iter().take(5).enumerate() {
+            let name = path
+                .file_name()
+                .and_then(|s| s.to_str())
+                .unwrap_or("?")
+                .to_string();
+            out.push(PaletteEntry {
+                label: format!("Open recent: {name}"),
+                hint: path.to_string_lossy().to_string(),
+                action: MenuAction::OpenRecent(i),
+            });
+        }
+        // Open tabs for quick jumping.
+        for tab in self.tabs.iter() {
+            if tab.format == DocFormat::Home {
+                continue;
+            }
+            out.push(PaletteEntry {
+                label: format!("Open tab: {}", tab.title),
+                hint: tab.path.as_ref().map(|p| p.to_string_lossy().to_string()).unwrap_or_default(),
+                action: MenuAction::OpenRecent(usize::MAX),
+            });
+        }
+        out
+    }
+
+    fn palette_visible(&self) -> Vec<PaletteEntry> {
+        let all = self.palette_all_entries();
+        let q = self.palette.as_ref().map(|p| p.query.clone()).unwrap_or_default();
+        if q.trim().is_empty() {
+            return all.into_iter().take(30).collect();
+        }
+        palette_filter(&q, &all).into_iter().take(30).cloned().collect()
+    }
+
+    fn apply_palette_entry(&mut self, entry: PaletteEntry, cx: &mut Context<Self>) {
+        // "Open tab:" rows are informational in this pass: focus the tab by title.
+        if entry.label.starts_with("Open tab: ") {
+            let title = entry.label.trim_start_matches("Open tab: ").to_string();
+            if let Some(ix) = self.tabs.iter().position(|t| t.title == title) {
+                self.switch_tab(ix, cx);
+                self.palette = None;
+                return;
+            }
+            self.palette = None;
+            cx.notify();
+            return;
+        }
+        self.palette = None;
+        // OpenRecent(MAX) is a tab-jump placeholder; anything else runs directly.
+        if let MenuAction::OpenRecent(i) = entry.action {
+            if i == usize::MAX {
+                cx.notify();
+                return;
+            }
+        }
+        self.do_menu_action(entry.action, cx);
+    }
+
+    // ------------------------------------------------------------------
+    // Export circuit as SVG + single-.lic share
+    // ------------------------------------------------------------------
+
+    /// Native save dialog for exporting the active circuit as `.svg`.
+    fn pick_export_svg(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            self.status = "Open a circuit first".into();
+            cx.notify();
+            return;
+        }
+        self.store_active_tab();
+        let title = self.tabs.get(self.active).map(|t| t.title.clone()).unwrap_or_else(|| "circuit".into());
+        let default_name = format!("{}.svg", sanitize_filename(&title));
+        let svg = crate::circuit::circuit_to_svg(&self.circuit);
+        self.status = "Choose where to save the SVG…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            use std::path::Path;
+            let rx = cx.update(|cx| cx.prompt_for_new_path(Path::new(""), Some(default_name.as_str())));
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(p))) => Some(p),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |a, cx| match picked {
+                Some(mut path) => {
+                    if path.extension().is_none() {
+                        path.set_extension("svg");
+                    }
+                    match std::fs::write(&path, &svg) {
+                        Ok(()) => a.status = format!("Exported SVG to {}", path.display()).into(),
+                        Err(e) => a.status = format!("Export failed: {e}").into(),
+                    }
+                    cx.notify();
+                }
+                None => {
+                    a.status = "Export cancelled".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Native file picker for importing a single `.lic` IC file.
+    /// The file is copied into the open project (or the global library).
+    fn pick_import_lic(&mut self, cx: &mut Context<Self>) {
+        self.status = "Choose a .lic file…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let rx = cx.update(|cx| {
+                cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Import Logix IC".into()),
+                })
+            });
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |a, cx| {
+                let Some(src) = picked else {
+                    a.status = "Import cancelled".into();
+                    cx.notify();
+                    return;
+                };
+                match project::load_ic_doc(&src) {
+                    Ok(doc) => {
+                        let dest_dir = a
+                            .project
+                            .as_ref()
+                            .map(|p| p.root.clone())
+                            .unwrap_or_else(ics_dir);
+                        let dest = project::unique_doc_path(&dest_dir, &sanitize_filename(&doc.name), project::IC_EXT);
+                        match project::save_ic_doc(&dest, &doc) {
+                            Ok(()) => {
+                                a.refresh_library();
+                                a.status = format!("Imported IC '{}' → {}", doc.name, dest.display()).into();
+                            }
+                            Err(e) => a.status = format!("Import failed: {e}").into(),
+                        }
+                    }
+                    Err(e) => a.status = format!("Not a Logix IC: {e}").into(),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    /// Export the active IC tab (or selected IC instance) as a single `.lic`.
+    fn pick_export_lic(&mut self, cx: &mut Context<Self>) {
+        // Source 1: an open IC tab — export its current definition.
+        let ic_tab_doc: Option<project::IcDoc> = match self.tabs.get(self.active) {
+            Some(tab) if tab.format == DocFormat::Ic => tab.ic.clone().map(|def| project::IcDoc {
+                id: tab.doc_id.clone(),
+                name: tab.title.clone(),
+                description: tab.ic_desc.clone(),
+                def,
+            }),
+            _ => None,
+        };
+        // Source 2: a selected IC instance in a circuit tab.
+        let embedded: Option<project::IcDoc> = if ic_tab_doc.is_none() {
+            self.selected
+                .iter()
+                .filter_map(|id| self.circuit.components.get(id))
+                .filter(|c| c.kind == Kind::Ic)
+                .filter_map(|c| {
+                    c.ic.as_ref().map(|def| project::IcDoc {
+                        id: def.id.clone(),
+                        name: def.name.clone(),
+                        description: def.description.clone(),
+                        def: def.as_ref().clone(),
+                    })
+                })
+                .next()
+        } else {
+            None
+        };
+        let Some(doc) = ic_tab_doc.or(embedded) else {
+            self.status = "Open an IC tab or select an IC instance to export".into();
+            cx.notify();
+            return;
+        };
+        let default_name = format!("{}.{}", sanitize_filename(&doc.name), project::IC_EXT);
+        self.status = "Choose where to save the .lic…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            use std::path::Path;
+            let rx = cx.update(|cx| cx.prompt_for_new_path(Path::new(""), Some(default_name.as_str())));
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(p))) => Some(p),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let _ = this.update(cx, |a, cx| match picked {
+                Some(mut path) => {
+                    if path.extension().is_none() {
+                        path.set_extension(project::IC_EXT);
+                    }
+                    match project::save_ic_doc(&path, &doc) {
+                        Ok(()) => a.status = format!("Exported IC to {}", path.display()).into(),
+                        Err(e) => a.status = format!("Export failed: {e}").into(),
+                    }
+                    cx.notify();
+                }
+                None => {
+                    a.status = "Export cancelled".into();
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+    }
+
+    // ------------------------------------------------------------------
+    // Crash recovery (explicit prompt for the autosave file)
+    // ------------------------------------------------------------------
+
+    fn restore_autosave(&mut self, cx: &mut Context<Self>) {
+        let path = autosave_path();
+        match project::load_circuit_doc(&path) {
+            Ok(doc) => {
+                self.store_active_tab();
+                self.tabs.push(DocTab::scratch("Restored", doc.circuit));
+                self.active = self.tabs.len() - 1;
+                self.load_tab_state(self.active, cx);
+                self.recovery_pending = false;
+                self.status = "Autosave restored — DEMO loads the sample circuit".into();
+                self.persist_session();
+            }
+            Err(e) => {
+                self.recovery_pending = false;
+                self.status = format!("Couldn't restore autosave: {e}").into();
                 cx.notify();
             }
         }
+    }
+
+    fn discard_autosave(&mut self, cx: &mut Context<Self>) {
+        let _ = std::fs::remove_file(autosave_path());
+        self.autosave_json = String::new();
+        self.recovery_pending = false;
+        self.status = "Autosave discarded — starting fresh".into();
+        cx.notify();
     }
 
     /// Delete via menu or action (shared body).
@@ -3074,6 +3816,7 @@ impl LogixApp {
         if self.is_home() || self.selected.is_empty() {
             return;
         }
+        self.push_undo();
         let ids: Vec<CompId> = self.selected.iter().copied().collect();
         for id in ids {
             self.remove_component_nosel(id, cx);
@@ -3105,6 +3848,7 @@ impl LogixApp {
         if payload.components.is_empty() {
             return;
         }
+        self.push_undo();
         let new_ids = self.circuit.paste_payload(&payload, 32., 32.);
         self.selected = new_ids.into_iter().collect();
         self.mark_dirty();
@@ -3388,6 +4132,7 @@ impl LogixApp {
     fn delete_wire_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
         if let CtxTarget::Wire(ix) = this.context_menu_target() {
             if ix < this.circuit.wires.len() {
+                this.push_undo();
                 this.circuit.wires.remove(ix);
                 this.mark_dirty();
                 this.status = "Wire removed".into();
@@ -4169,6 +4914,27 @@ impl LogixApp {
                 cx,
                 |this, cx| this.do_toggle_run(cx),
             ))
+            .child(self.tool_button("btn-step", "STEP", ButtonStyle::Default, cx, |this, cx| {
+                this.do_step_once(cx);
+            }))
+            .child(self.tool_button(
+                "btn-undo",
+                "UNDO",
+                ButtonStyle::Default,
+                cx,
+                |this, cx| this.do_undo(cx),
+            ))
+            .child(self.tool_button(
+                "btn-redo",
+                "REDO",
+                ButtonStyle::Default,
+                cx,
+                |this, cx| this.do_redo(cx),
+            ))
+            .child(self.tool_button("btn-palette", "⌘K", ButtonStyle::Default, cx, |this, cx| {
+                this.palette = Some(PaletteState { query: String::new(), selected: 0 });
+                cx.notify();
+            }))
             .child(self.tool_button("btn-speed", speed_label, ButtonStyle::Default, cx, |this, cx| {
                 this.do_cycle_speed(cx);
             }))
@@ -5493,7 +6259,7 @@ fn fit_transform(min: (f32, f32), max: (f32, f32), viewport: (f32, f32)) -> (f32
 
 #[cfg(test)]
 mod ui_tests {
-    use super::{filter_kinds, fit_transform, parse_period_us, CompFilter, ALL_KINDS};
+    use super::{filter_kinds, fit_transform, palette_filter, palette_match_score, parse_period_us, CompFilter, PaletteEntry, MenuAction, ALL_KINDS};
 
     #[test]
     fn parse_periods() {
@@ -5597,6 +6363,41 @@ mod ui_tests {
         // 10000x1000 circuit in a 1000x600 viewport -> zoom hits the 0.1 floor
         let (zoom, _) = fit_transform((0., 0.), (10000., 1000.), (1000., 600.));
         assert!((zoom - 0.1).abs() < 1e-3, "clamped to min zoom, got {zoom}");
+    }
+
+    #[test]
+    fn palette_fuzzy_matches_commands() {
+        let entries = vec![
+            PaletteEntry { label: "Step Once".into(), hint: "N".into(), action: MenuAction::StepOnce },
+            PaletteEntry { label: "Export Circuit as SVG".into(), hint: "".into(), action: MenuAction::ExportSvg },
+            PaletteEntry { label: "Undo".into(), hint: "".into(), action: MenuAction::Undo },
+        ];
+        // Empty query matches everything.
+        assert_eq!(palette_filter("", &entries).len(), 3);
+        // Subsequence + case-insensitive.
+        assert_eq!(palette_filter("step", &entries).len(), 1);
+        assert_eq!(palette_filter("STEP", &entries).len(), 1);
+        assert_eq!(palette_filter("svg", &entries).len(), 1);
+        assert!(palette_filter("zzz", &entries).is_empty());
+        // Scores prefer prefix/contiguous matches.
+        let s_step = palette_match_score("step", "Step Once N").unwrap();
+        let s_svg_step = palette_match_score("step", "Export Circuit as SVG step").unwrap_or(usize::MAX);
+        assert!(s_step <= s_svg_step);
+        assert!(palette_match_score("xyz", "Step Once").is_none());
+    }
+
+    #[test]
+    fn palette_commands_cover_new_features() {
+        let cmds = super::LogixApp::palette_commands();
+        let has = |label: &str| cmds.iter().any(|c| c.label == label);
+        assert!(has("Step Once (single tick)"));
+        assert!(has("Undo"));
+        assert!(has("Redo"));
+        assert!(has("Export Circuit as SVG…"));
+        assert!(has("Import IC (.lic)…"));
+        assert!(has("Export IC (.lic)…"));
+        assert!(has("Settings…"));
+        assert!(has("Keyboard Shortcuts"));
     }
 }
 
@@ -6236,6 +7037,447 @@ pub fn ics_dir() -> std::path::PathBuf {
         .unwrap_or_else(|| std::path::PathBuf::from(".logix-ics"))
 }
 
+/// All shortcuts shown in the Shortcuts dialog (label, keys).
+pub const SHORTCUTS_LIST: &[(&str, &str)] = &[
+    ("Run / Pause", "Space"),
+    ("Step Once (single tick)", "N / Ctrl+Space"),
+    ("Delete selection", "Del / Backspace"),
+    ("Duplicate", "D"),
+    ("Convert to IC", "C"),
+    ("Copy / Cut / Paste", "Ctrl+C / Ctrl+X / Ctrl+V"),
+    ("Select All", "Ctrl+A"),
+    ("Undo / Redo", "Ctrl+Z / Ctrl+Y"),
+    ("Command Palette", "Ctrl+K"),
+    ("Export SVG", "Ctrl+E"),
+    ("Save / Open", "Ctrl+S / Ctrl+O"),
+    ("Tick Speed / Turbo", "T / Shift+T"),
+    ("Fit circuit", "F"),
+    ("Zoom In / Out / 1:1", "+ / - / 1:1 / FIT"),
+    ("Pan / Zoom", "right-drag / wheel"),
+    ("Select / Marquee", "left-click / drag"),
+    ("Context menu", "right-click"),
+    ("Cancel / Close", "Esc"),
+    ("Shortcuts", "F1"),
+    ("Settings", "Ctrl+,"),
+];
+
+impl LogixApp {
+    fn render_palette(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let query = self.palette.as_ref().map(|p| p.query.clone()).unwrap_or_default();
+        let sel = self.palette.as_ref().map(|p| p.selected).unwrap_or(0);
+        let visible = self.palette_visible();
+        let mut list = div().id("palette-list").flex().flex_col().gap(px(2.)).max_h(px(320.)).overflow_y_scroll();
+        for (ix, entry) in visible.iter().enumerate() {
+            let active = ix == sel % visible.len().max(1);
+            let action = entry.action;
+            let label = entry.label.clone();
+            let hint = entry.hint.clone();
+            list = list.child(
+                div()
+                    .id(("palette-item", ix))
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_3()
+                    .py(px(5.))
+                    .rounded_sm()
+                    .text_size(px(12.))
+                    .cursor_pointer()
+                    .bg(if active { alpha(col(ACCENT), 0.18) } else { alpha(col(0xffffff), 0.02) })
+                    .text_color(col(TEXT))
+                    .child(div().child(label).flex_1())
+                    .child(div().child(hint).text_size(px(10.)).text_color(alpha(col(DIM), 0.7)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.do_menu_action(action, cx);
+                        this.palette = None;
+                        cx.notify();
+                    })),
+            );
+        }
+        if visible.is_empty() {
+            list = list.child(
+                div()
+                    .child("No matches — try another search")
+                    .text_size(px(12.))
+                    .text_color(alpha(col(DIM), 0.8))
+                    .px_3()
+                    .py(px(6.)),
+            );
+        }
+        div()
+            .id("palette-overlay")
+            .absolute()
+            .inset_0()
+            .bg(alpha(col(0x000000), 0.55))
+            .flex()
+            .justify_center()
+            .child(
+                div()
+                    .id("palette-dialog")
+                    .mt(px(80.))
+                    .w(px(520.))
+                    .h(px(400.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_3()
+                    .rounded_lg()
+                    .bg(col(PANEL_2))
+                    .border_1()
+                    .border_color(col(BORDER))
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .id("palette-input")
+                            .px_3()
+                            .py(px(6.))
+                            .rounded_md()
+                            .bg(col(BG))
+                            .border_1()
+                            .border_color(col(BORDER))
+                            .child(if query.is_empty() {
+                                "Type a command… (↑↓ navigate, Enter run, Esc close)".to_string()
+                            } else {
+                                query.clone()
+                            })
+                            .text_size(px(13.))
+                            .text_color(if query.is_empty() { alpha(col(DIM), 0.7) } else { col(TEXT) }),
+                    )
+                    .child(list)
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    })),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.palette = None;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_shortcuts_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut rows = div().id("shortcuts-list").flex().flex_col().gap(px(4.)).overflow_y_scroll();
+        for (label, keys) in SHORTCUTS_LIST {
+            rows = rows.child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .px_2()
+                    .py(px(2.))
+                    .child(div().child(*label).flex_1().text_size(px(12.)).text_color(col(TEXT)))
+                    .child(div().child(*keys).text_size(px(11.)).text_color(col(ACCENT))),
+            );
+        }
+        div()
+            .id("shortcuts-overlay")
+            .absolute()
+            .inset_0()
+            .bg(alpha(col(0x000000), 0.6))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("shortcuts-dialog")
+                    .w(px(440.))
+                    .max_h(px(520.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(col(PANEL_2))
+                    .border_1()
+                    .border_color(col(BORDER))
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .child("Keyboard Shortcuts")
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(col(ACCENT)),
+                    )
+                    .child(rows)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("shortcuts-close")
+                                    .px_3()
+                                    .py(px(4.))
+                                    .rounded_sm()
+                                    .text_size(px(12.))
+                                    .cursor_pointer()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(col(BG))
+                                    .bg(col(HIGH))
+                                    .child("CLOSE (Esc)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.shortcuts_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    })),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.shortcuts_open = false;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_settings_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let speed_label: &'static str = match self.tick_ms {
+            0..=49 => "FAST (30ms)",
+            50..=149 => "NORM (80ms)",
+            _ => "SLOW (200ms)",
+        };
+        div()
+            .id("settings-overlay")
+            .absolute()
+            .inset_0()
+            .bg(alpha(col(0x000000), 0.6))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("settings-dialog")
+                    .w(px(420.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(col(PANEL_2))
+                    .border_1()
+                    .border_color(col(BORDER))
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .child("Settings")
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(col(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .child("Preferences save to config.json and apply immediately.")
+                            .text_size(px(11.))
+                            .text_color(alpha(col(DIM), 0.8)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .flex_col()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .child(div().child(format!("Grid: {}", if self.show_grid { "ON" } else { "OFF" })).flex_1().text_size(px(12.)).text_color(col(TEXT)))
+                                    .child(
+                                        div()
+                                            .id("settings-grid")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_sm()
+                                            .text_size(px(11.))
+                                            .cursor_pointer()
+                                            .bg(alpha(col(0xffffff), 0.08))
+                                            .child("TOGGLE")
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.show_grid = !this.show_grid;
+                                                this.save_prefs();
+                                                cx.notify();
+                                            })),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .child(format!("Snap: {} · Autosave: {} · Speed: {} · Turbo: ×{}", if self.snap_enabled { "ON" } else { "OFF" }, if self.autosave_enabled { "ON" } else { "OFF" }, speed_label, self.speed_mult))
+                                    .text_size(px(12.))
+                                    .text_color(col(TEXT)),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_wrap()
+                                    .gap_2()
+                                    .child(
+                                        div()
+                                            .id("settings-snap")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_sm()
+                                            .text_size(px(11.))
+                                            .cursor_pointer()
+                                            .bg(alpha(col(0xffffff), 0.08))
+                                            .child(if self.snap_enabled { "SNAP: ON" } else { "SNAP: OFF" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.snap_enabled = !this.snap_enabled;
+                                                this.save_prefs();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-autosave")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_sm()
+                                            .text_size(px(11.))
+                                            .cursor_pointer()
+                                            .bg(alpha(col(0xffffff), 0.08))
+                                            .child(if self.autosave_enabled { "AUTOSAVE: ON" } else { "AUTOSAVE: OFF" })
+                                            .on_click(cx.listener(|this, _, _, cx| {
+                                                this.autosave_enabled = !this.autosave_enabled;
+                                                this.save_prefs();
+                                                cx.notify();
+                                            })),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-speed")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_sm()
+                                            .text_size(px(11.))
+                                            .cursor_pointer()
+                                            .bg(alpha(col(0xffffff), 0.08))
+                                            .child("SPEED")
+                                            .on_click(cx.listener(|this, _, _, cx| this.do_cycle_speed(cx))),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("settings-turbo")
+                                            .px_2()
+                                            .py(px(2.))
+                                            .rounded_sm()
+                                            .text_size(px(11.))
+                                            .cursor_pointer()
+                                            .bg(alpha(col(0xffffff), 0.08))
+                                            .child("TURBO")
+                                            .on_click(cx.listener(|this, _, _, cx| this.do_cycle_turbo(cx))),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("settings-close")
+                                    .px_3()
+                                    .py(px(4.))
+                                    .rounded_sm()
+                                    .text_size(px(12.))
+                                    .cursor_pointer()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(col(BG))
+                                    .bg(col(HIGH))
+                                    .child("DONE (Esc)")
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        this.settings_open = false;
+                                        cx.notify();
+                                    })),
+                            ),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    })),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.settings_open = false;
+                cx.notify();
+            }))
+            .into_any_element()
+    }
+
+    fn render_recovery_dialog(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        div()
+            .id("recovery-overlay")
+            .absolute()
+            .inset_0()
+            .bg(alpha(col(0x000000), 0.65))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("recovery-dialog")
+                    .w(px(400.))
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(col(PANEL_2))
+                    .border_1()
+                    .border_color(col(BORDER))
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .child("Crash recovery")
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(col(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .child("An autosave from your last session was found. Restore it or start fresh?")
+                            .text_size(px(12.))
+                            .text_color(col(TEXT)),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .gap_2()
+                            .justify_end()
+                            .child(
+                                div()
+                                    .id("recovery-restore")
+                                    .px_3()
+                                    .py(px(4.))
+                                    .rounded_sm()
+                                    .text_size(px(12.))
+                                    .cursor_pointer()
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(col(BG))
+                                    .bg(col(HIGH))
+                                    .child("RESTORE")
+                                    .on_click(cx.listener(|this, _, _, cx| this.restore_autosave(cx))),
+                            )
+                            .child(
+                                div()
+                                    .id("recovery-discard")
+                                    .px_3()
+                                    .py(px(4.))
+                                    .rounded_sm()
+                                    .text_size(px(12.))
+                                    .cursor_pointer()
+                                    .text_color(col(TEXT))
+                                    .bg(alpha(col(DANGER), 0.2))
+                                    .child("DISCARD")
+                                    .on_click(cx.listener(|this, _, _, cx| this.discard_autosave(cx))),
+                            ),
+                    )
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    })),
+            )
+            .into_any_element()
+    }
+}
+
 fn sanitize_filename(name: &str) -> String {
     let clean: String = name
         .chars()
@@ -6441,7 +7683,16 @@ impl Render for LogixApp {
             || self.prompt.is_some()
             || self.confirm.is_some()
             || self.context_menu.is_some()
-            || self.search_focus.is_some();
+            || self.search_focus.is_some()
+            || self.palette.is_some()
+            || self.shortcuts_open
+            || self.settings_open
+            || self.recovery_pending;
+        // Pre-render overlays that need &mut self before chaining (borrow fix).
+        let palette_overlay = self.palette.is_some().then(|| self.render_palette(cx));
+        let shortcuts_overlay = self.shortcuts_open.then(|| self.render_shortcuts_dialog(cx));
+        let settings_overlay = self.settings_open.then(|| self.render_settings_dialog(cx));
+        let recovery_overlay = self.recovery_pending.then(|| self.render_recovery_dialog(cx));
         div()
             .id("root")
             .key_context(if menu_open { "Dialog" } else { "Logix" })
@@ -6456,6 +7707,15 @@ impl Render for LogixApp {
             .on_action(cx.listener(Self::convert_selection))
             .on_action(cx.listener(Self::cancel_pending))
             .on_action(cx.listener(Self::toggle_run))
+            .on_action(cx.listener(Self::step_once))
+            .on_action(cx.listener(Self::undo_edit))
+            .on_action(cx.listener(Self::redo_edit))
+            .on_action(cx.listener(Self::toggle_palette))
+            .on_action(cx.listener(Self::export_svg))
+            .on_action(cx.listener(Self::import_lic))
+            .on_action(cx.listener(Self::export_lic))
+            .on_action(cx.listener(Self::open_shortcuts))
+            .on_action(cx.listener(Self::open_settings))
             .on_action(cx.listener(Self::cycle_speed))
             .on_action(cx.listener(Self::cycle_turbo))
             .on_action(cx.listener(Self::clear_circuit))
@@ -6510,6 +7770,10 @@ impl Render for LogixApp {
                     .map(|m| (m.id, m.pos, m.typed.clone())),
                 |root, (id, pos, typed)| root.child(render_matrix_menu(id, pos, typed, cx)),
             )
+            .when_some(palette_overlay, |root, overlay| root.child(overlay))
+            .when_some(shortcuts_overlay, |root, overlay| root.child(overlay))
+            .when_some(settings_overlay, |root, overlay| root.child(overlay))
+            .when_some(recovery_overlay, |root, overlay| root.child(overlay))
     }
 }
 

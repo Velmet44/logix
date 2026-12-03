@@ -672,6 +672,84 @@ pub fn save_session_to(path: &Path, session: &Session) {
 }
 
 // ---------------------------------------------------------------------------
+// App config (defaults, grid snap, autosave) backed by config.json
+// ---------------------------------------------------------------------------
+
+/// Persistent user preferences. All fields have `#[serde(default)]`-style
+/// fallbacks via `Default` so old/hand-edited files keep loading.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct AppConfig {
+    #[serde(default = "default_tick_ms")]
+    pub tick_ms: u64,
+    #[serde(default = "default_speed_mult")]
+    pub speed_mult: u32,
+    #[serde(default = "default_true")]
+    pub show_grid: bool,
+    #[serde(default = "default_true")]
+    pub snap_enabled: bool,
+    #[serde(default = "default_true")]
+    pub autosave_enabled: bool,
+}
+
+fn default_tick_ms() -> u64 {
+    80
+}
+fn default_speed_mult() -> u32 {
+    1
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        AppConfig {
+            tick_ms: default_tick_ms(),
+            speed_mult: default_speed_mult(),
+            show_grid: true,
+            snap_enabled: true,
+            autosave_enabled: true,
+        }
+    }
+}
+
+pub fn config_path() -> PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("USERPROFILE").map(PathBuf::from));
+    match home {
+        Some(h) => h.join(".logix").join("config.json"),
+        None => PathBuf::from(".logix-config.json"),
+    }
+}
+
+pub fn load_config() -> AppConfig {
+    load_config_from(&config_path())
+}
+
+pub fn load_config_from(path: &Path) -> AppConfig {
+    std::fs::read_to_string(path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<AppConfig>(&s).ok())
+        .unwrap_or_default()
+}
+
+pub fn save_config(config: &AppConfig) {
+    save_config_to(&config_path(), config);
+}
+
+pub fn save_config_to(path: &Path, config: &AppConfig) {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+    }
+    if let Ok(json) = serde_json::to_string_pretty(config) {
+        let _ = std::fs::write(path, json);
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Name helpers
 // ---------------------------------------------------------------------------
 
@@ -1034,5 +1112,34 @@ mod tests {
         let ids = top.transitive_ic_ids();
         assert!(ids.contains(&outer_def.id));
         assert!(ids.contains(&inner_def.id));
+    }
+
+    #[test]
+    fn config_roundtrip_with_defaults() {
+        let dir = tmp_root("config");
+        let path = dir.join("config.json");
+        let cfg = AppConfig {
+            tick_ms: 30,
+            speed_mult: 10,
+            show_grid: false,
+            snap_enabled: false,
+            autosave_enabled: false,
+        };
+        save_config_to(&path, &cfg);
+        let back = load_config_from(&path);
+        assert_eq!(back.tick_ms, 30);
+        assert_eq!(back.speed_mult, 10);
+        assert!(!back.show_grid);
+        assert!(!back.snap_enabled);
+        assert!(!back.autosave_enabled);
+        // Missing file -> defaults; partial JSON -> defaults for the rest.
+        let missing = load_config_from(&dir.join("nope.json"));
+        assert_eq!(missing.tick_ms, 80);
+        std::fs::write(&path, r#"{"tick_ms":200}"#).unwrap();
+        let partial = load_config_from(&path);
+        assert_eq!(partial.tick_ms, 200);
+        assert!(partial.show_grid);
+        assert!(partial.autosave_enabled);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
