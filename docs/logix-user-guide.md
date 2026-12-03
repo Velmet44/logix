@@ -42,7 +42,84 @@ Pins (left side): `X0..Xn` address bits, `Y0..Ym` address bits, `D` data,
 - Address width grows automatically: 8×8 needs 3+3 bits, 32×32 needs 5+5.
 - **Right-click** → resize menu: presets 8x8, 16x16, 32x32, 64x64, 8x32,
   32x8, or type any `WxH` (max 64×64). Resizing clears the screen.
+- **Right-click → Matrix Depth…** switches between mono and color:
+  `Mono` (1 data wire per pixel) or 1/2/4 bits per red/green/blue channel
+  (3/6/12 data wires). The framebuffer stores packed color per pixel.
 - The image is saved inside the circuit file.
+
+### CONST-HI / CONST-LO  🟢⬛
+Fixed `1` / fixed `0` sources. Unlike an INPUT left on, they can never be
+clicked by accident — use them for enables, select-line tie-offs, and
+decoder tricks. One output pin each, no configuration.
+
+### STEP  🟡
+A single-pulse source: click it and it emits `1` for exactly one
+simulation tick, then goes quiet. Walk a counter, register, or RAM forward
+by hand — the debugging companion to the `N` single-step key.
+
+### SWITCH BANK / BTN BANK  🟠⬜
+A row of N switches in one box. Click a cell to flip it (SWITCH, saved
+with the circuit) or hold it (BTN, momentary — release clears it).
+- **Right-click → Width…** or type a number (1–32, default 8).
+- A width-4 BTN BANK is a D-pad; a wide SWITCH BANK sets an
+  operand/address without placing a dozen INPUTs.
+
+### KEYPAD  🟧
+A grid of keys (default 4×4) that outputs the pressed key as a binary
+number, plus a `VALID` pin that is high while any key is held. Calculator
+digit entry with no hand-built encoder.
+- **Right-click → Width…** to set the grid (`WxH`, 1–8 each).
+
+### REGISTER  🔵
+W transparent latch bits with one write-enable: while **WE = 1** the
+outputs follow the `D` inputs; when WE drops, the values freeze and hold.
+Program counter, accumulator, calculator memory, game state.
+- **Right-click → Width…** (1–16). Level-sensitive (transparent while
+  enabled) — no edge semantics, same as the rest of the engine.
+
+### COUNTER  🔵
+W-bit counter with `CLK` + `RST` + `EN`. Counts up on each rising clock
+edge while enabled; reset zeroes it. Scores, timers, PC stepping, RAM
+address walking. Drive CLK from a CLOCK part or a STEP part for manual
+stepping.
+- **Right-click → Width…** (1–16).
+
+### RAM  🟣
+A real memory: `A` address in, `D` data in, `WE` write-enable in,
+`Q` data out. Asynchronous read, level-sensitive write; contents save
+with the circuit.
+- **Right-click → Width…** for geometry (`cells × bits`, default 8×8,
+  max 1024×16), **Edit Cells…** for the cell editor (click cells to set
+  bits). Preload values and tie `WE` to CONST-LO and the RAM *is* a ROM.
+
+### MUX / DEMUX  🔵🟣
+N-to-1 selector / 1-to-N router with select pins. ALU operand choice,
+signal routing, register-file reads — and with data tied to CONST-HI, a
+DEMUX is an address/chip-select decoder, no third part needed.
+- **Right-click → Width…** snaps to 2/4/8 data inputs.
+
+### ADDER  🩵
+W-bit add/subtract with `SUB` select, carry in/out and a zero flag.
+Subtraction plus the zero flag also gives you comparison.
+- **Right-click → Width…** (1–16).
+
+### SHIFT REG  🩵
+W bits that shift left/right one step per tick (`SH` + `DIR`, serial in
+`SI`) or parallel-load (`LD` + `D`). Shift-and-add multiply/divide,
+scrolling text, dice/randomness with an XOR.
+- **Right-click → Width…** (1–16).
+
+### MERGE / SPLIT  🔵
+N individual wires bundled into one routable bus (MERGE) and back out
+again (SPLIT). Still N boolean wires underneath — purely organizational,
+drawn thick so a bus reads as a bus. See Wiring for the one-drag trick.
+- **Right-click → Width…** (1–32).
+
+### RGB  🩷
+A lamp showing any of 8–4096 colors with no analog system: three input
+groups (`R`, `G`, `B`), each 1/2/4 wires — more wires high means a
+brighter channel. 1 bit per channel is the classic 8 colors.
+- **Right-click → Width…** for bits per channel (1/2/4).
 
 ### Logic gates  🔵🟣🩷
 `AND OR NOT NAND NOR XOR XNOR` — drawn with classic distinctive shapes.
@@ -72,28 +149,36 @@ Two ways to get one:
 | Wire two pins                   | **Drag** pin → pin (or click pin, then pin)    |
 | Wire direction                  | Either order — output → input is automatic     |
 | Replace a wire                  | Connect a new wire to the same input pin       |
+| Wire a whole bus                | Drag bus pin → bus pin: all matching wires connect in one step (widths must match) |
 | Cut a wire                      | **Right-click** on the wire                    |
 | Move a component                | **Drag** its body (snaps to an 8px grid)       |
 | Delete a component              | **Right-click** its body, or select + `delete` |
+| Resize / reconfigure            | **Right-click** its body → Width… / Size… / Depth… / Edit Cells… |
 | Duplicate selected              | `d`                                            |
+| Undo / redo                     | `ctrl-z` / `ctrl-y`                            |
 | Pan the view                    | **Drag** empty canvas                          |
 | Zoom                            | **Mouse wheel** (anchored at cursor), or `+ / − / 1:1 / FIT` buttons, `f` = fit |
 | Deselect / cancel wiring        | `esc` or click empty canvas                    |
 | Select                          | Click a body (shows cyan border)               |
 
 Wires are **green when the signal is high**, gray-blue when low.
+Bus wires (touching MERGE/SPLIT or multi-bit ports) draw **thicker**.
 
 ---
 
 ## Simulation
 
 - **RUN / PAUSE** — `space` or the toolbar button.
+- **STEP** — `n` or `ctrl-space` advances exactly one tick while paused
+  (the STEP *part* fires a one-tick pulse into the circuit instead).
 - **SPD** — tick speed: SLOW (200ms) → NORM (80ms) → FAST (30ms).
 - **NO LAG mode** — toolbar toggle. Normal mode gives every gate a
   one-tick delay (great for latches, oscillators and seeing propagation).
   NO LAG settles the whole circuit instantly — combinational outputs
   appear immediately. Feedback loops freeze instead of oscillating in
   this mode; switch back to DELAYED for clock/oscillator demos.
+- Sequential parts (REGISTER, COUNTER, RAM, SHIFT) are level-sensitive
+  with the same one-tick discipline — no hidden edge semantics.
 - The status bar shows run state, component count, wire count and zoom.
 
 ---
@@ -116,10 +201,14 @@ Wires are **green when the signal is high**, gray-blue when low.
 | Key           | Action                       |
 | ------------- | ---------------------------- |
 | `space`       | run / pause                  |
+| `n` / `ctrl-space` | step exactly one tick   |
 | `delete`      | delete selected component    |
 | `d`           | duplicate selected           |
 | `f`           | fit circuit in view          |
 | `esc`         | cancel wiring / selection / menus |
+| `ctrl-z` / `ctrl-y` | undo / redo            |
+| `ctrl-k`      | command palette              |
+| `ctrl-e`      | export circuit as SVG        |
 | `ctrl-s`      | save                         |
 | `ctrl-o`      | load                         |
 | `ctrl-d`      | load the demo                |

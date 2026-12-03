@@ -44,15 +44,54 @@ pub enum Kind {
     Ic,
     /// Addressable LED matrix display (framebuffer persists until rewritten).
     Matrix,
+    /// Fixed HIGH source (never changes, not clickable).
+    ConstHi,
+    /// Fixed LOW source (never changes, not clickable).
+    ConstLo,
+    /// Single-pulse source: one tick-wide `1` per click, then auto-resets.
+    Step,
+    /// Row of N toggle switches in one box (width configurable).
+    SwitchBank,
+    /// Row of N momentary buttons in one box (width configurable).
+    BtnBank,
+    /// Grid of keys emitting the pressed key as a binary code + VALID.
+    Keypad,
+    /// W-bit transparent latch array with write-enable.
+    Register,
+    /// W-bit counter with clock, reset and enable (rising-edge clock).
+    Counter,
+    /// Addressable RAM: address + data-in + write-enable in, data-out.
+    Ram,
+    /// N-to-1 selector (data inputs + select pins).
+    Mux,
+    /// 1-to-N router (data + select in; doubles as address decoder).
+    Demux,
+    /// W-bit adder/subtractor with carry in/out and zero flag.
+    Adder,
+    /// W-bit shift register with parallel load and direction select.
+    Shift,
+    /// N individual wires bundled into one routable bus.
+    Merge,
+    /// One routable bus fanned out into N individual wires.
+    Split,
+    /// RGB lamp: 3 x D-bit color buses decoded into a color (no outputs).
+    Rgb,
 }
 
-pub const ALL_KINDS: [Kind; 13] = [
+pub const ALL_KINDS: [Kind; 29] = [
     Kind::Input,
     Kind::Button,
     Kind::Clock,
+    Kind::ConstHi,
+    Kind::ConstLo,
+    Kind::Step,
+    Kind::SwitchBank,
+    Kind::BtnBank,
+    Kind::Keypad,
     Kind::Led,
     Kind::Seg,
     Kind::Matrix,
+    Kind::Rgb,
     Kind::And,
     Kind::Or,
     Kind::Not,
@@ -60,6 +99,15 @@ pub const ALL_KINDS: [Kind; 13] = [
     Kind::Nor,
     Kind::Xor,
     Kind::Xnor,
+    Kind::Register,
+    Kind::Counter,
+    Kind::Ram,
+    Kind::Mux,
+    Kind::Demux,
+    Kind::Adder,
+    Kind::Shift,
+    Kind::Merge,
+    Kind::Split,
 ];
 
 impl Kind {
@@ -79,6 +127,22 @@ impl Kind {
             Kind::Xnor => "XNOR",
             Kind::Ic => "IC",
             Kind::Matrix => "MATRIX",
+            Kind::ConstHi => "CONST-HI",
+            Kind::ConstLo => "CONST-LO",
+            Kind::Step => "STEP",
+            Kind::SwitchBank => "SWITCH BANK",
+            Kind::BtnBank => "BTN BANK",
+            Kind::Keypad => "KEYPAD",
+            Kind::Register => "REGISTER",
+            Kind::Counter => "COUNTER",
+            Kind::Ram => "RAM",
+            Kind::Mux => "MUX",
+            Kind::Demux => "DEMUX",
+            Kind::Adder => "ADDER",
+            Kind::Shift => "SHIFT REG",
+            Kind::Merge => "MERGE",
+            Kind::Split => "SPLIT",
+            Kind::Rgb => "RGB",
         }
     }
 
@@ -88,14 +152,19 @@ impl Kind {
             Kind::Seg => 4,
             Kind::And | Kind::Or | Kind::Nand | Kind::Nor | Kind::Xor | Kind::Xnor => 2,
             Kind::Input | Kind::Button | Kind::Clock | Kind::Ic | Kind::Matrix => 0,
+            // Width-dependent kinds report through `Component::num_inputs`.
+            _ => 0,
         }
     }
 
     pub fn outputs(self) -> usize {
         match self {
-            Kind::Led | Kind::Seg | Kind::Ic | Kind::Matrix => 0,
+            Kind::Led | Kind::Seg | Kind::Ic | Kind::Matrix | Kind::Rgb => 0,
             Kind::Input | Kind::Button | Kind::Clock | Kind::And | Kind::Or | Kind::Not
-            | Kind::Nand | Kind::Nor | Kind::Xor | Kind::Xnor => 1,
+            | Kind::Nand | Kind::Nor | Kind::Xor | Kind::Xnor | Kind::ConstHi | Kind::ConstLo
+            | Kind::Step => 1,
+            // Width-dependent kinds report through `Component::num_outputs`.
+            _ => 0,
         }
     }
 
@@ -226,10 +295,110 @@ pub struct Component {
     /// For Kind::Matrix: compact serialization of the framebuffer ('0'/'1').
     #[serde(default)]
     pub frame_data: String,
+    /// Width for single-width parts: Switch/BtnBank, Register, Counter,
+    /// Mux/Demux data inputs, Adder/Shift/Register/Counter data width,
+    /// Split/Merge bus width. Clamped per kind (see `clamp_widths`).
+    #[serde(default = "default_data_w")]
+    pub data_w: u32,
+    /// Second dimension: Keypad rows (cols live in `data_w`), RAM data bits
+    /// (cell count lives in `data_w`).
+    #[serde(default = "default_data_h")]
+    pub data_h: u32,
+    /// Bits per color channel for Kind::Rgb (1/2/4). 0 = unused.
+    #[serde(default = "default_rgb_depth")]
+    pub rgb_depth: u32,
+    /// Bits per color channel for Kind::Matrix (0 = mono legacy behavior).
+    #[serde(default)]
+    pub cdepth: u32,
+    /// Persistent bit state for SwitchBank toggles, Register latches and
+    /// Counter value (LSB-first). Sized by `init_state`.
+    #[serde(default)]
+    pub sbits: Vec<bool>,
+    /// Persistent RAM contents (cells * bits, row-major). Sized by `init_state`.
+    #[serde(default)]
+    pub ram: Vec<bool>,
+    /// Persistent color framebuffer for color Matrix (row-major packed RGB).
+    /// Empty for mono matrices.
+    #[serde(default)]
+    pub cframe: Vec<u32>,
+    /// Rising-edge memory for Kind::Counter (previous CLK value).
+    #[serde(skip)]
+    pub edge_prev: bool,
+    /// Pressed key index+1 for Kind::Keypad (0 = none). Momentary, not saved.
+    #[serde(skip)]
+    pub pressed: usize,
 }
 
 fn default_mx() -> u32 {
     8
+}
+
+fn default_data_w() -> u32 {
+    8
+}
+
+fn default_data_h() -> u32 {
+    8
+}
+
+fn default_rgb_depth() -> u32 {
+    1
+}
+
+/// Clamp dimensions into their per-kind legal ranges.
+/// Returns (primary, secondary): primary is the bit/bus width (or keypad
+/// cols, or RAM cell count); secondary is keypad rows or RAM data bits.
+pub fn clamp_dims(kind: Kind, w: u32, h: u32) -> (u32, u32) {
+    match kind {
+        Kind::SwitchBank | Kind::BtnBank => (w.clamp(1, 32), h),
+        Kind::Keypad => (w.clamp(1, 8), h.clamp(1, 8)),
+        Kind::Ram => (w.clamp(1, 1024), h.clamp(1, 16)),
+        Kind::Counter | Kind::Register | Kind::Adder | Kind::Shift => (w.clamp(1, 16), h),
+        Kind::Mux | Kind::Demux => {
+            let n = if w <= 2 { 2 } else if w <= 4 { 4 } else { 8 };
+            (n, h)
+        }
+        Kind::Split | Kind::Merge => (w.clamp(1, 32), h),
+        Kind::Rgb => (if w <= 1 { 1 } else if w <= 2 { 2 } else { 4 }, h),
+        _ => (w, h),
+    }
+}
+
+/// Clamp a single width value (menus that only edit the primary dimension).
+/// Number of data pins for a keypad of `cols` x `rows` keys.
+pub fn keypad_bits(cols: u32, rows: u32) -> usize {
+    addr_bits(cols.max(1) * rows.max(1)).max(1)
+}
+
+/// Pack R/G/B channel bits (LSB-first per channel) into one u24 value.
+pub fn pack_rgb(r: &[bool], g: &[bool], b: &[bool]) -> u32 {
+    let ch = |bits: &[bool]| bits.iter().enumerate().fold(0u32, |a, (i, &v)| a | ((v as u32) << i));
+    (ch(r) << 16) | (ch(g) << 8) | ch(b)
+}
+
+/// Decode a packed RGB value into an (r, g, b) triple of 0..=255.
+pub fn unpack_rgb(packed: u32, depth: u32) -> (u8, u8, u8) {
+    let max = ((1u32 << depth.max(1)) - 1).max(1) as f32;
+    let scale = |v: u32| ((v as f32 / max) * 255.0).round() as u8;
+    (
+        scale((packed >> 16) & 0xFF),
+        scale((packed >> 8) & 0xFF),
+        scale(packed & 0xFF),
+    )
+}
+
+/// Decode an Rgb component's live inputs into a packed RGB value.
+pub fn rgb_live(inputs: &[bool], depth: u32) -> u32 {
+    let d = depth.max(1) as usize;
+    let ch = |off: usize| &inputs[off.min(inputs.len())..(off + d).min(inputs.len())];
+    pack_rgb(ch(0), ch(d), ch(2 * d))
+}
+
+/// Default on-canvas size for placing a fresh part (default dimensions).
+pub fn default_size(kind: Kind) -> (f32, f32) {
+    let mut tmp = Circuit::empty();
+    let id = tmp.add(kind, 0., 0.);
+    tmp.components.get(&id).map(|c| c.size()).unwrap_or((92., 68.))
 }
 
 /// Address bits needed to index `n` positions.
@@ -252,8 +421,26 @@ impl Component {
         match &self.ic {
             Some(ic) => ic.num_inputs(),
             None => match self.kind {
-                // X bits, Y bits, DATA, WRITE
-                Kind::Matrix => 2 + addr_bits(self.mx_w) + addr_bits(self.mx_h),
+                // X bits, Y bits, DATA (1 or 3*depth), WRITE
+                Kind::Matrix => {
+                    let nxa = addr_bits(self.mx_w);
+                    let nyb = addr_bits(self.mx_h);
+                    let d = if self.cdepth == 0 { 1 } else { 3 * self.cdepth as usize };
+                    nxa + nyb + d + 1
+                }
+                Kind::SwitchBank | Kind::BtnBank | Kind::Keypad | Kind::ConstHi
+                | Kind::ConstLo | Kind::Step => 0,
+                Kind::Register => self.data_w as usize + 1, // D[W] + WE
+                Kind::Counter => 3,                          // CLK + RST + EN
+                Kind::Ram => {
+                    addr_bits(self.data_w) + self.data_h as usize + 1 // A + D + WE
+                }
+                Kind::Mux => self.data_w as usize + addr_bits(self.data_w), // D[N] + S
+                Kind::Demux => 1 + addr_bits(self.data_w), // D + S
+                Kind::Adder => 2 * self.data_w as usize + 2, // A + B + SUB + CIN
+                Kind::Shift => self.data_w as usize + 4, // D + LD + SH + DIR + SI
+                Kind::Split | Kind::Merge => self.data_w as usize,
+                Kind::Rgb => 3 * self.rgb_depth.max(1) as usize,
                 k => k.inputs(),
             },
         }
@@ -262,7 +449,144 @@ impl Component {
     pub fn num_outputs(&self) -> usize {
         match &self.ic {
             Some(ic) => ic.num_outputs(),
-            None => self.kind.outputs(),
+            None => match self.kind {
+                Kind::SwitchBank | Kind::BtnBank => self.data_w as usize,
+                Kind::Keypad => keypad_bits(self.data_w, self.data_h) + 1, // code + VALID
+                Kind::Register | Kind::Counter | Kind::Shift => self.data_w as usize,
+                Kind::Ram => self.data_h as usize, // Q
+                Kind::Mux => 1,
+                Kind::Demux => self.data_w as usize,
+                Kind::Adder => self.data_w as usize + 2, // S + COUT + ZERO
+                Kind::Split | Kind::Merge => self.data_w as usize,
+                k => k.outputs(),
+            },
+        }
+    }
+
+    /// Evenly-spaced pin position for multi-pin sides.
+    fn spread_pin(&self, side: PinSide, ix: usize, n: usize) -> (f32, f32) {
+        let (w, h) = self.size();
+        let y = h * (ix as f32 + 1.) / (n as f32 + 1.);
+        match side {
+            PinSide::In => (0., y),
+            PinSide::Out => (w, y),
+        }
+    }
+
+    /// True when the given pin belongs to a multi-bit bus group
+    /// (thick rendering + bundle wiring).
+    pub fn pin_is_bus(&self, side: PinSide, ix: usize) -> bool {
+        if self.ic.is_some() {
+            return false;
+        }
+        match self.kind {
+            Kind::Split | Kind::Merge => true,
+            Kind::SwitchBank | Kind::BtnBank => true, // Q bus out
+            Kind::Register => true, // D/WE in, Q out (all bus-grouped)
+            Kind::Counter => side == PinSide::Out,
+            Kind::Ram => {
+                let na = addr_bits(self.data_w);
+                let nb = self.data_h as usize;
+                match side {
+                    PinSide::In => ix < na + nb, // A + D (not WE)
+                    PinSide::Out => true,       // Q
+                }
+            }
+            Kind::Mux => {
+                let n = self.data_w as usize;
+                match side {
+                    PinSide::In => ix < n, // D (not S)
+                    PinSide::Out => false, // single Y
+                }
+            }
+            Kind::Demux => {
+                match side {
+                    PinSide::In => false, // D + S single
+                    PinSide::Out => true, // Y bus
+                }
+            }
+            Kind::Adder => {
+                let w = self.data_w as usize;
+                match side {
+                    PinSide::In => ix < 2 * w, // A + B (not SUB/CIN)
+                    PinSide::Out => ix < w,   // S (not COUT/ZERO)
+                }
+            }
+            Kind::Shift => {
+                let w = self.data_w as usize;
+                match side {
+                    PinSide::In => ix < w, // D (not LD/SH/DIR/SI)
+                    PinSide::Out => true,  // Q
+                }
+            }
+            Kind::Keypad => side == PinSide::Out && ix < self.num_outputs() - 1, // code, not VALID
+            Kind::Rgb => true,
+            Kind::Matrix => {
+                if self.cdepth == 0 {
+                    return false;
+                }
+                let nxa = addr_bits(self.mx_w);
+                let nyb = addr_bits(self.mx_h);
+                let d = 3 * self.cdepth as usize;
+                matches!(side, PinSide::In) && ix >= nxa + nyb && ix < nxa + nyb + d
+            }
+            _ => false,
+        }
+    }
+
+    /// Bus group for bundle wiring: (width, position-in-group) when the pin
+    /// is part of a multi-bit group, else None.
+    pub fn bus_port(&self, side: PinSide, ix: usize) -> Option<(usize, usize)> {
+        if !self.pin_is_bus(side, ix) {
+            return None;
+        }
+        match self.kind {
+            Kind::Split | Kind::Merge | Kind::Register | Kind::Counter | Kind::Shift
+            | Kind::SwitchBank | Kind::BtnBank => Some((self.data_w as usize, ix)),
+            Kind::Ram => {
+                let na = addr_bits(self.data_w);
+                let nb = self.data_h as usize;
+                match side {
+                    PinSide::In => {
+                        if ix < na {
+                            Some((na, ix))
+                        } else {
+                            Some((nb, ix - na))
+                        }
+                    }
+                    PinSide::Out => Some((nb, ix)),
+                }
+            }
+            Kind::Mux => Some((self.data_w as usize, ix)),
+            Kind::Demux => match side {
+                PinSide::In => None, // not bus (guarded above, but be explicit)
+                PinSide::Out => Some((self.data_w as usize, ix)),
+            },
+            Kind::Adder => {
+                let w = self.data_w as usize;
+                match side {
+                    PinSide::In => {
+                        if ix < w {
+                            Some((w, ix))
+                        } else {
+                            Some((w, ix - w))
+                        }
+                    }
+                    PinSide::Out => Some((w, ix)),
+                }
+            }
+            Kind::Keypad => Some((self.num_outputs() - 1, ix)),
+            Kind::Rgb => {
+                let d = self.rgb_depth.max(1) as usize;
+                Some((3 * d, ix))
+            }
+            Kind::Matrix => {
+                let nxa = addr_bits(self.mx_w);
+                let nyb = addr_bits(self.mx_h);
+                let d = 3 * self.cdepth.max(1) as usize;
+                Some((d, ix - nxa - nyb))
+            }
+            _ => None,
         }
     }
 
@@ -278,6 +602,20 @@ impl Component {
                         ((34. + self.mx_h as f32 * cell).max(24. + 15. * n_in)).max(90.),
                     )
                 }
+                Kind::SwitchBank | Kind::BtnBank => {
+                    let w = self.data_w.max(1) as f32;
+                    ((44. + w * 16.).max(76.), 64.)
+                }
+                Kind::Keypad => {
+                    let (cw, rh) = (self.data_w.max(1) as f32, self.data_h.max(1) as f32);
+                    (16. + cw * 34., 30. + rh * 34.)
+                }
+                Kind::Register | Kind::Counter | Kind::Ram | Kind::Mux | Kind::Demux
+                | Kind::Adder | Kind::Shift | Kind::Split | Kind::Merge => {
+                    let n = self.num_inputs().max(self.num_outputs()).max(1) as f32;
+                    (110., (30. * n + 20.).max(80.))
+                }
+                Kind::Rgb => (92., 96.),
                 _ => kind_size(self.kind),
             },
         }
@@ -293,6 +631,16 @@ impl Component {
                     let (_, h) = self.size();
                     (0., h * (ix as f32 + 1.) / (n + 1.))
                 }
+                Kind::SwitchBank | Kind::BtnBank | Kind::Keypad | Kind::Register
+                | Kind::Counter | Kind::Ram | Kind::Mux | Kind::Demux | Kind::Adder
+                | Kind::Shift | Kind::Split | Kind::Merge | Kind::Rgb => {
+                    let n = match side {
+                        PinSide::In => self.num_inputs(),
+                        PinSide::Out => self.num_outputs(),
+                    }
+                    .max(1);
+                    self.spread_pin(side, ix, n)
+                }
                 _ => pin_pos(self.kind, side, ix),
             },
         }
@@ -306,10 +654,134 @@ impl Component {
             format!("X{}", ix)
         } else if ix < nxa + nyb {
             format!("Y{}", ix - nxa)
-        } else if ix == nxa + nyb {
-            "D".into()
+        } else if self.cdepth == 0 {
+            if ix == nxa + nyb {
+                "D".into()
+            } else {
+                "W".into()
+            }
         } else {
-            "W".into()
+            let d = 3 * self.cdepth as usize;
+            let rel = ix - nxa - nyb;
+            if rel < d {
+                let ch = ["R", "G", "B"][rel / self.cdepth.max(1) as usize];
+                format!("{}{}", ch, rel % self.cdepth.max(1) as usize)
+            } else {
+                "W".into()
+            }
+        }
+    }
+
+    /// Label of an input pin for the multi-bit kinds.
+    pub fn bus_pin_label(&self, side: PinSide, ix: usize) -> String {
+        let w = self.data_w as usize;
+        match self.kind {
+            Kind::SwitchBank | Kind::BtnBank => format!("Q{}", ix),
+            Kind::Keypad => {
+                if ix < self.num_outputs() - 1 {
+                    format!("B{}", ix)
+                } else {
+                    "VLD".into()
+                }
+            }
+            Kind::Register => match side {
+                PinSide::In => {
+                    if ix < w {
+                        format!("D{}", ix)
+                    } else {
+                        "WE".into()
+                    }
+                }
+                PinSide::Out => format!("Q{}", ix),
+            },
+            Kind::Counter => match side {
+                PinSide::In => ["CLK", "RST", "EN"][ix.min(2)].into(),
+                PinSide::Out => format!("Q{}", ix),
+            },
+            Kind::Ram => {
+                let na = addr_bits(self.data_w);
+                let nb = self.data_h as usize;
+                match side {
+                    PinSide::In => {
+                        if ix < na {
+                            format!("A{}", ix)
+                        } else if ix < na + nb {
+                            format!("D{}", ix - na)
+                        } else {
+                            "WE".into()
+                        }
+                    }
+                    PinSide::Out => format!("Q{}", ix),
+                }
+            }
+            Kind::Mux => match side {
+                PinSide::In => {
+                    if ix < w {
+                        format!("D{}", ix)
+                    } else {
+                        format!("S{}", ix - w)
+                    }
+                }
+                PinSide::Out => "Y".into(),
+            },
+            Kind::Demux => match side {
+                PinSide::In => {
+                    if ix == 0 {
+                        "D".into()
+                    } else {
+                        format!("S{}", ix - 1)
+                    }
+                }
+                PinSide::Out => format!("Y{}", ix),
+            },
+            Kind::Adder => {
+                match side {
+                    PinSide::In => {
+                        if ix < w {
+                            format!("A{}", ix)
+                        } else if ix < 2 * w {
+                            format!("B{}", ix - w)
+                        } else if ix == 2 * w {
+                            "SUB".into()
+                        } else {
+                            "CIN".into()
+                        }
+                    }
+                    PinSide::Out => {
+                        if ix < w {
+                            format!("S{}", ix)
+                        } else if ix == w {
+                            "COUT".into()
+                        } else {
+                            "ZERO".into()
+                        }
+                    }
+                }
+            }
+            Kind::Shift => match side {
+                PinSide::In => {
+                    if ix < w {
+                        format!("D{}", ix)
+                    } else {
+                        ["LD", "SH", "DIR", "SI"][ix - w.min(ix)].into()
+                    }
+                }
+                PinSide::Out => format!("Q{}", ix),
+            },
+            Kind::Split => match side {
+                PinSide::In => format!("B{}", ix),
+                PinSide::Out => format!("D{}", ix),
+            },
+            Kind::Merge => match side {
+                PinSide::In => format!("D{}", ix),
+                PinSide::Out => format!("B{}", ix),
+            },
+            Kind::Rgb => {
+                let d = self.rgb_depth.max(1) as usize;
+                let ch = ["R", "G", "B"][(ix / d).min(2)];
+                format!("{}{}", ch, ix % d)
+            }
+            _ => String::new(),
         }
     }
 
@@ -318,6 +790,103 @@ impl Component {
             Some(ic) => ic.name.clone(),
             None => self.kind.name().to_string(),
         }
+    }
+
+    /// Size persistent + live state vectors for the kind and dimensions.
+    /// Persistent vectors (`sbits`, `ram`) are preserved when their size
+    /// already matches; otherwise they reset to all-false.
+    pub fn init_state(&mut self) {
+        let (dw, dh) = clamp_dims(self.kind, self.data_w.max(1), self.data_h);
+        self.data_w = dw;
+        // Clamp the secondary dimension as well so hand-made files with
+        // a zero height can't produce degenerate (but non-crashing) parts.
+        match self.kind {
+            Kind::Keypad | Kind::Ram => {
+                self.data_h = dh.max(1);
+            }
+            _ => {}
+        }
+        self.inputs = vec![false; self.num_inputs()];
+        // Only multi-output kinds keep a live `outs` vector; single-output
+        // parts drive `out` (see `out_bit`).
+        if Self::drives_outs(self.kind) {
+            self.outs = vec![false; self.num_outputs()];
+        } else {
+            self.outs.clear();
+        }
+        self.out = matches!(self.kind, Kind::ConstHi);
+        self.edge_prev = false;
+        self.pressed = 0;
+        let sbits_len = match self.kind {
+            Kind::SwitchBank | Kind::BtnBank => self.data_w as usize,
+            Kind::Register | Kind::Counter => self.data_w as usize,
+            Kind::Shift => self.data_w as usize,
+            _ => 0,
+        };
+        if self.sbits.len() != sbits_len {
+            self.sbits = vec![false; sbits_len];
+        }
+        let ram_len = match self.kind {
+            Kind::Ram => self.data_w as usize * self.data_h as usize,
+            _ => 0,
+        };
+        if self.ram.len() != ram_len {
+            self.ram = vec![false; ram_len];
+        }
+        if self.kind == Kind::Matrix {
+            let n = (self.mx_w as usize) * (self.mx_h as usize);
+            if self.cdepth == 0 {
+                self.cframe.clear();
+                if self.frame.len() != n {
+                    self.frame = vec![false; n];
+                    if self.frame_data.len() == n {
+                        for (i, ch) in self.frame_data.chars().enumerate() {
+                            self.frame[i] = ch == '1';
+                        }
+                    }
+                }
+            } else if self.cframe.len() != n {
+                self.cframe = vec![0; n];
+            }
+        }
+    }
+
+    /// Live value of an output pin.
+    ///
+    /// Multi-output native parts (banks, keypads, registers, RAM, …) and
+    /// ICs drive `outs`; single-output parts (gates, inputs, constants,
+    /// STEP) drive `out`.
+    pub fn out_bit(&self, ix: usize) -> bool {
+        if self.ic.is_some() {
+            return self.outs.get(ix).copied().unwrap_or(false);
+        }
+        match self.kind {
+            Kind::SwitchBank | Kind::BtnBank | Kind::Keypad | Kind::Register
+            | Kind::Counter | Kind::Ram | Kind::Mux | Kind::Demux | Kind::Adder
+            | Kind::Shift | Kind::Split | Kind::Merge => {
+                self.outs.get(ix).copied().unwrap_or(false)
+            }
+            _ => self.out,
+        }
+    }
+
+    /// True when this kind drives its outputs through `outs`.
+    pub fn drives_outs(kind: Kind) -> bool {
+        matches!(
+            kind,
+            Kind::SwitchBank
+                | Kind::BtnBank
+                | Kind::Keypad
+                | Kind::Register
+                | Kind::Counter
+                | Kind::Ram
+                | Kind::Mux
+                | Kind::Demux
+                | Kind::Adder
+                | Kind::Shift
+                | Kind::Split
+                | Kind::Merge
+        )
     }
 
     /// Swap the embedded definition (e.g. when its library entry was saved).
@@ -511,7 +1080,7 @@ impl Circuit {
     pub fn add(&mut self, kind: Kind, x: f32, y: f32) -> CompId {
         let id = self.next_id;
         self.next_id += 1;
-        let comp = Component {
+        let mut comp = Component {
             id,
             kind,
             x,
@@ -530,7 +1099,21 @@ impl Circuit {
             mx_h: 8,
             frame: Vec::new(),
             frame_data: String::new(),
+            data_w: 8,
+            data_h: 8,
+            rgb_depth: 1,
+            cdepth: 0,
+            sbits: Vec::new(),
+            ram: Vec::new(),
+            cframe: Vec::new(),
+            edge_prev: false,
+            pressed: 0,
         };
+        if kind == Kind::Keypad {
+            comp.data_w = 4;
+            comp.data_h = 4;
+        }
+        comp.init_state();
         self.components.insert(id, comp);
         id
     }
@@ -573,6 +1156,15 @@ impl Circuit {
             mx_h: 8,
             frame: Vec::new(),
             frame_data: String::new(),
+            data_w: 8,
+            data_h: 8,
+            rgb_depth: 1,
+            cdepth: 0,
+            sbits: Vec::new(),
+            ram: Vec::new(),
+            cframe: Vec::new(),
+            edge_prev: false,
+            pressed: 0,
         };
         self.components.insert(id, comp);
         id
@@ -603,12 +1195,49 @@ impl Circuit {
         Ok(())
     }
 
+    /// Bundle-wire two matching bus ports pin-for-pin starting at the given
+    /// pins (position `i` to position `i`, for the overlapping tail).
+    /// Replaces existing wires on those inputs. The caller pushes a single
+    /// undo snapshot for the whole bundle.
+    pub fn connect_bus(&mut self, from: PinRef, to: PinRef) -> Result<usize, String> {
+        let (fb, tb) = (self.bus_port_of(from), self.bus_port_of(to));
+        let (Some((fw, fp)), Some((tw, tp))) = (fb, tb) else {
+            return Err("Both ends must be bus pins".into());
+        };
+        if from.side != PinSide::Out || to.side != PinSide::In {
+            return Err("Wire must go from an output pin to an input pin".into());
+        }
+        let n = (fw.saturating_sub(fp)).min(tw.saturating_sub(tp));
+        if n == 0 {
+            return Err("Nothing to wire on this bus".into());
+        }
+        if fw != tw {
+            return Err(format!("Bus widths differ ({} vs {})", fw, tw));
+        }
+        let fc = self.components.get(&from.comp).ok_or("Unknown component")?;
+        let tc = self.components.get(&to.comp).ok_or("Unknown component")?;
+        if from.ix + n > fc.num_outputs() || to.ix + n > tc.num_inputs() {
+            return Err("Pin does not exist".into());
+        }
+        for i in 0..n {
+            let f = PinRef { comp: from.comp, side: PinSide::Out, ix: from.ix + i };
+            let t = PinRef { comp: to.comp, side: PinSide::In, ix: to.ix + i };
+            self.wires.retain(|w| w.to != t);
+            self.wires.push(Wire { from: f, to: t });
+        }
+        Ok(n)
+    }
+
+    /// Bus group of an arbitrary pin, if it belongs to one.
+    pub fn bus_port_of(&self, r: PinRef) -> Option<(usize, usize)> {
+        self.components.get(&r.comp)?.bus_port(r.side, r.ix)
+    }
+
     pub fn pin_value(&self, r: PinRef) -> Option<bool> {
         let c = self.components.get(&r.comp)?;
-        Some(match (r.side, &c.ic) {
-            (PinSide::Out, Some(_)) => c.outs.get(r.ix).copied().unwrap_or(false),
-            (PinSide::Out, None) => c.out,
-            (PinSide::In, _) => c.inputs.get(r.ix).copied().unwrap_or(false),
+        Some(match r.side {
+            PinSide::Out => c.out_bit(r.ix),
+            PinSide::In => c.inputs.get(r.ix).copied().unwrap_or(false),
         })
     }
 
@@ -668,6 +1297,48 @@ impl Circuit {
                     }
                 }
             }
+            // Single-pulse sources and edge-triggered counters consume
+            // their per-step state once per tick (not per settle pass).
+            for c in self.components.values_mut() {
+                match c.kind {
+                    Kind::Step => {
+                        // acc_ms doubles as the armed flag (1 = armed).
+                        if c.acc_ms > 0 {
+                            c.out = true;
+                            c.acc_ms = 0;
+                        } else {
+                            c.out = false;
+                        }
+                    }
+                    Kind::Counter => {
+                        let w = (c.data_w.max(1).min(32)) as usize;
+                        let mask = if w >= 32 { u32::MAX } else { (1u32 << w) - 1 };
+                        let clk = c.inputs.first().copied().unwrap_or(false);
+                        let rst = c.inputs.get(1).copied().unwrap_or(false);
+                        let en = c.inputs.get(2).copied().unwrap_or(false);
+                        let mut count =
+                            c.sbits.iter().enumerate().fold(0u32, |a, (i, &b)| {
+                                a | ((b as u32) << i.min(31))
+                            });
+                        if rst {
+                            count = 0;
+                        } else if en && clk && !c.edge_prev {
+                            count = count.wrapping_add(1) & mask;
+                        }
+                        c.edge_prev = clk;
+                        for (i, bit) in c.sbits.iter_mut().enumerate().take(w) {
+                            *bit = (count >> i) & 1 == 1;
+                        }
+                        if c.outs.len() != w {
+                            c.outs = vec![false; w];
+                        }
+                        for (i, o) in c.outs.iter_mut().enumerate().take(w) {
+                            *o = (count >> i) & 1 == 1;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
 
         for pass in 0..passes {
@@ -689,9 +1360,9 @@ impl Circuit {
             .iter()
             .filter_map(|w| {
                 let src = self.components.get(&w.from.comp)?;
-                let v = match (&src.ic, w.from.side) {
-                    (Some(_), PinSide::Out) => src.outs.get(w.from.ix).copied().unwrap_or(false),
-                    _ => src.out,
+                let v = match w.from.side {
+                    PinSide::Out => src.out_bit(w.from.ix),
+                    PinSide::In => false,
                 };
                 Some((w.to, v))
             })
@@ -748,19 +1419,243 @@ impl Circuit {
                     }
                     let nxa = addr_bits(c.mx_w);
                     let nyb = addr_bits(c.mx_h);
-                    if c.inputs.last().copied().unwrap_or(false) && w > 0 && h > 0 {
+                    let d = if c.cdepth == 0 {
+                        1
+                    } else {
+                        3 * c.cdepth as usize
+                    };
+                    if c.cdepth > 0 && c.cframe.len() != w * h {
+                        c.cframe = vec![0; w * h];
+                    }
+                    if c.inputs.get(nxa + nyb + d).copied().unwrap_or(false) && w > 0 && h > 0 {
                         let x = bits_to_index(&c.inputs[0..nxa.min(c.inputs.len())]);
                         let y = bits_to_index(
                             &c.inputs[nxa.min(c.inputs.len())
                                 ..(nxa + nyb).min(c.inputs.len())],
                         );
-                        let data = c.inputs.get(nxa + nyb).copied().unwrap_or(false);
                         if x < w && y < h {
                             let idx = y * w + x;
-                            if c.frame[idx] != data {
-                                c.frame[idx] = data;
+                            if c.cdepth == 0 {
+                                let data =
+                                    c.inputs.get(nxa + nyb).copied().unwrap_or(false);
+                                if c.frame[idx] != data {
+                                    c.frame[idx] = data;
+                                    changed = true;
+                                }
+                            } else {
+                                let dd = c.cdepth as usize;
+                                let base = nxa + nyb;
+                                let ch = |off: usize| {
+                                    &c.inputs[off.min(c.inputs.len())
+                                        ..(off + dd).min(c.inputs.len())]
+                                };
+                                let v = pack_rgb(ch(base), ch(base + dd), ch(base + 2 * dd));
+                                if c.cframe[idx] != v {
+                                    c.cframe[idx] = v;
+                                    changed = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                Kind::SwitchBank | Kind::BtnBank | Kind::Split | Kind::Merge => {
+                    for (i, o) in c.outs.iter_mut().enumerate() {
+                        let v = c.inputs.get(i).copied().unwrap_or(false);
+                        // Banks drive from latched state; split/merge copy inputs.
+                        let v = match c.kind {
+                            Kind::SwitchBank | Kind::BtnBank => {
+                                c.sbits.get(i).copied().unwrap_or(false)
+                            }
+                            _ => v,
+                        };
+                        if *o != v {
+                            *o = v;
+                            changed = true;
+                        }
+                    }
+                }
+                Kind::Keypad => {
+                    let k = c.num_outputs().saturating_sub(1);
+                    let mut code = vec![false; k];
+                    let mut valid = false;
+                    if c.pressed > 0 {
+                        let keys = (c.data_w.max(1) * c.data_h.max(1)) as usize;
+                        let idx = (c.pressed - 1).min(keys.saturating_sub(1));
+                        for (i, b) in code.iter_mut().enumerate() {
+                            *b = (idx >> i) & 1 == 1;
+                        }
+                        valid = true;
+                    }
+                    for (i, o) in c.outs.iter_mut().enumerate() {
+                        let v = if i < k { code[i] } else { valid };
+                        if *o != v {
+                            *o = v;
+                            changed = true;
+                        }
+                    }
+                }
+                Kind::Register => {
+                    let w = c.data_w as usize;
+                    let we = c.inputs.get(w).copied().unwrap_or(false);
+                    if we {
+                        for (i, b) in c.sbits.iter_mut().enumerate().take(w) {
+                            let v = c.inputs.get(i).copied().unwrap_or(false);
+                            if *b != v {
+                                *b = v;
                                 changed = true;
                             }
+                        }
+                    }
+                    for (i, o) in c.outs.iter_mut().enumerate().take(w) {
+                        let v = c.sbits.get(i).copied().unwrap_or(false);
+                        if *o != v {
+                            *o = v;
+                            changed = true;
+                        }
+                    }
+                }
+                Kind::Ram => {
+                    let na = addr_bits(c.data_w);
+                    let nb = c.data_h as usize;
+                    let cells = c.data_w as usize;
+                    let addr = bits_to_index(&c.inputs[0..na.min(c.inputs.len())]);
+                    let we = c.inputs.get(na + nb).copied().unwrap_or(false);
+                    if we && addr < cells {
+                        for i in 0..nb {
+                            let v = c.inputs.get(na + i).copied().unwrap_or(false);
+                            let at = addr * nb + i;
+                            if at < c.ram.len() && c.ram[at] != v {
+                                c.ram[at] = v;
+                                changed = true;
+                            }
+                        }
+                    }
+                    for (i, o) in c.outs.iter_mut().enumerate().take(nb) {
+                        let v = if addr < cells {
+                            c.ram.get(addr * nb + i).copied().unwrap_or(false)
+                        } else {
+                            false
+                        };
+                        if *o != v {
+                            *o = v;
+                            changed = true;
+                        }
+                    }
+                }
+                Kind::Mux => {
+                    let n = c.data_w as usize;
+                    let ns = addr_bits(c.data_w);
+                    let sel = bits_to_index(
+                        &c.inputs[n.min(c.inputs.len())..(n + ns).min(c.inputs.len())],
+                    )
+                    .min(n.saturating_sub(1));
+                    let v = c.inputs.get(sel).copied().unwrap_or(false);
+                    if let Some(o) = c.outs.first_mut() {
+                        if *o != v {
+                            *o = v;
+                            changed = true;
+                        }
+                    }
+                }
+                Kind::Demux => {
+                    let n = c.data_w as usize;
+                    let ns = addr_bits(c.data_w);
+                    let sel = bits_to_index(
+                        &c.inputs[1.min(c.inputs.len())..(1 + ns).min(c.inputs.len())],
+                    )
+                    .min(n.saturating_sub(1));
+                    let d = c.inputs.first().copied().unwrap_or(false);
+                    for (i, o) in c.outs.iter_mut().enumerate().take(n) {
+                        let v = d && i == sel;
+                        if *o != v {
+                            *o = v;
+                            changed = true;
+                        }
+                    }
+                }
+                Kind::Adder => {
+                    let w = c.data_w.max(1) as usize;
+                    let mut carry = {
+                        let sub = c.inputs.get(2 * w).copied().unwrap_or(false);
+                        let cin = c.inputs.get(2 * w + 1).copied().unwrap_or(false);
+                        (cin ^ sub) as u32
+                    };
+                    let sub = c.inputs.get(2 * w).copied().unwrap_or(false);
+                    let mut sum = vec![false; w];
+                    for i in 0..w {
+                        let a = c.inputs.get(i).copied().unwrap_or(false) as u32;
+                        let mut b = c.inputs.get(w + i).copied().unwrap_or(false) as u32;
+                        if sub {
+                            b ^= 1;
+                        }
+                        let s = a + b + carry;
+                        sum[i] = s & 1 == 1;
+                        carry = (s >> 1) & 1;
+                    }
+                    let zero = sum.iter().all(|&b| !b);
+                    for (i, o) in c.outs.iter_mut().enumerate().take(w) {
+                        if *o != sum[i] {
+                            *o = sum[i];
+                            changed = true;
+                        }
+                    }
+                    for (i, v) in [carry == 1, zero].into_iter().enumerate() {
+                        if let Some(o) = c.outs.get_mut(w + i) {
+                            if *o != v {
+                                *o = v;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+                Kind::Shift => {
+                    let w = c.data_w as usize;
+                    let ld = c.inputs.get(w).copied().unwrap_or(false);
+                    let sh = c.inputs.get(w + 1).copied().unwrap_or(false);
+                    let dir = c.inputs.get(w + 2).copied().unwrap_or(false);
+                    let si = c.inputs.get(w + 3).copied().unwrap_or(false);
+                    if ld {
+                        for (i, b) in c.sbits.iter_mut().enumerate().take(w) {
+                            let v = c.inputs.get(i).copied().unwrap_or(false);
+                            if *b != v {
+                                *b = v;
+                                changed = true;
+                            }
+                        }
+                    } else if sh && w > 0 {
+                        if !dir {
+                            // Shift left: SI enters bit 0.
+                            for i in (1..w).rev() {
+                                let v = c.sbits[i - 1];
+                                if c.sbits[i] != v {
+                                    c.sbits[i] = v;
+                                    changed = true;
+                                }
+                            }
+                            if c.sbits[0] != si {
+                                c.sbits[0] = si;
+                                changed = true;
+                            }
+                        } else {
+                            // Shift right: SI enters the top bit.
+                            for i in 0..w - 1 {
+                                let v = c.sbits[i + 1];
+                                if c.sbits[i] != v {
+                                    c.sbits[i] = v;
+                                    changed = true;
+                                }
+                            }
+                            if c.sbits[w - 1] != si {
+                                c.sbits[w - 1] = si;
+                                changed = true;
+                            }
+                        }
+                    }
+                    for (i, o) in c.outs.iter_mut().enumerate().take(w) {
+                        let v = c.sbits.get(i).copied().unwrap_or(false);
+                        if *o != v {
+                            *o = v;
+                            changed = true;
                         }
                     }
                 }
@@ -789,7 +1684,8 @@ impl Circuit {
                 return;
             }
             let (w, h) = (w.clamp(1, 64), h.clamp(1, 64));
-            2 + addr_bits(w) + addr_bits(h)
+            let d = if c.cdepth == 0 { 1 } else { 3 * c.cdepth as usize };
+            addr_bits(w) + addr_bits(h) + d + 1
         } else {
             return;
         };
@@ -798,11 +1694,98 @@ impl Circuit {
             c.mx_w = w;
             c.mx_h = h;
             c.frame = vec![false; (w as usize) * (h as usize)];
+            c.cframe = vec![0; (w as usize) * (h as usize)];
             c.inputs = vec![false; c.num_inputs()];
         }
         // Drop wires that drove pins which no longer exist after the shrink.
         self.wires
             .retain(|w| !(w.to.comp == id && w.to.ix >= new_len));
+    }
+
+    /// Set a color depth on a Matrix (0 = mono, else bits per channel).
+    /// Resizing semantics: the framebuffer clears, inputs resize.
+    pub fn set_matrix_depth(&mut self, id: CompId, depth: u32) {
+        let new_len = if let Some(c) = self.components.get(&id) {
+            if c.kind != Kind::Matrix {
+                return;
+            }
+            let depth = if depth <= 1 { 1 } else if depth == 2 { 2 } else { 4 };
+            let d = 3 * depth as usize;
+            addr_bits(c.mx_w) + addr_bits(c.mx_h) + d + 1
+        } else {
+            return;
+        };
+        if let Some(c) = self.components.get_mut(&id) {
+            let depth = if depth <= 1 { 1 } else if depth == 2 { 2 } else { 4 };
+            c.cdepth = depth;
+            let n = (c.mx_w as usize) * (c.mx_h as usize);
+            c.cframe = vec![0; n];
+            c.inputs = vec![false; c.num_inputs()];
+        }
+        self.wires
+            .retain(|w| !(w.to.comp == id && w.to.ix >= new_len));
+    }
+
+    /// Resize a width-based part (banks, register, counter, mux/demux,
+    /// adder, shift, split/merge, rgb depth, keypad grid, RAM geometry).
+    /// Clears live state; persistent bit state resets since pin meaning
+    /// changed.
+    pub fn resize_data(&mut self, id: CompId, w: u32, h: u32) {
+        let supported = matches!(
+            self.components.get(&id).map(|c| c.kind),
+            Some(
+                Kind::SwitchBank
+                    | Kind::BtnBank
+                    | Kind::Register
+                    | Kind::Counter
+                    | Kind::Mux
+                    | Kind::Demux
+                    | Kind::Adder
+                    | Kind::Shift
+                    | Kind::Split
+                    | Kind::Merge
+                    | Kind::Keypad
+                    | Kind::Ram
+                    | Kind::Rgb
+            )
+        );
+        if !supported {
+            return;
+        }
+        if let Some(c) = self.components.get_mut(&id) {
+            match c.kind {
+                Kind::SwitchBank | Kind::BtnBank | Kind::Register | Kind::Counter
+                | Kind::Mux | Kind::Demux | Kind::Adder | Kind::Shift | Kind::Split
+                | Kind::Merge => {
+                    let (dw, _) = clamp_dims(c.kind, w.max(1), h.max(1));
+                    c.data_w = dw;
+                }
+                Kind::Keypad => {
+                    let (dw, dh) = clamp_dims(c.kind, w.max(1), h.max(1));
+                    c.data_w = dw;
+                    c.data_h = dh;
+                }
+                Kind::Ram => {
+                    let (dw, dh) = clamp_dims(c.kind, w.max(1), h.max(1));
+                    c.data_w = dw;
+                    c.data_h = dh;
+                }
+                Kind::Rgb => {
+                    let (dw, _) = clamp_dims(c.kind, w.max(1), h.max(1));
+                    c.rgb_depth = dw;
+                }
+                _ => return,
+            }
+            c.init_state();
+        }
+        // Pin counts changed: drop wires touching pins that no longer exist.
+        if let Some(c) = self.components.get(&id) {
+            let (ni, no) = (c.num_inputs(), c.num_outputs());
+            self.wires.retain(|w| {
+                !(w.to.comp == id && w.to.ix >= ni)
+                    && !(w.from.comp == id && w.from.ix >= no)
+            });
+        }
     }
 
     /// Encode live matrix framebuffers into their compact serialized form.
@@ -845,18 +1828,19 @@ impl Circuit {
                     }
                 }
             } else {
-                c.inputs = vec![false; c.num_inputs()];
-                c.outs.clear();
-                c.out = if c.kind.is_stateful() { c.state } else { false };
-                if c.kind == Kind::Matrix {
-                    let n = (c.mx_w as usize) * (c.mx_h as usize);
-                    c.frame = vec![false; n];
-                    if c.frame_data.len() == n {
-                        for (i, ch) in c.frame_data.chars().enumerate() {
-                            c.frame[i] = ch == '1';
-                        }
-                    }
+                // Clamp any hand-edited dimensions, then size live state.
+                // Persistent vectors (sbits/ram/cframe) survive reload;
+                // only their *sizes* are validated here.
+                let (dw, dh) = clamp_dims(c.kind, c.data_w, c.data_h);
+                c.data_w = dw;
+                c.data_h = dh;
+                if matches!(c.kind, Kind::Rgb) && !(1..=4).contains(&c.rgb_depth) {
+                    c.rgb_depth = 1;
                 }
+                if matches!(c.kind, Kind::Matrix) && c.cdepth > 4 {
+                    c.cdepth = 0;
+                }
+                c.init_state();
             }
         }
     }
@@ -1064,9 +2048,9 @@ pub fn circuit_to_svg(c: &Circuit) -> String {
         let y0 = fc.y + fy;
         let x1 = tc.x + tx;
         let y1 = tc.y + ty;
-        let hi = match (&fc.ic, w.from.side) {
-            (Some(_), PinSide::Out) => fc.outs.get(w.from.ix).copied().unwrap_or(false),
-            _ => fc.out,
+        let hi = match w.from.side {
+            PinSide::Out => fc.out_bit(w.from.ix),
+            PinSide::In => false,
         };
         let dx = ((x1 - x0) * 0.45).max(24.0);
         let color = if hi { "#4ade80" } else { "#526180" };
@@ -1103,6 +2087,19 @@ pub fn circuit_to_svg(c: &Circuit) -> String {
             "<g><rect x=\"{:.1}\" y=\"{:.1}\" width=\"{:.1}\" height=\"{:.1}\" rx=\"8\" fill=\"#161b22\" stroke=\"#2b3446\" stroke-width=\"1.5\"/>\n",
             comp.x, comp.y, w, h
         ));
+        // RGB lamp: color swatch decoded from the live inputs.
+        if comp.kind == Kind::Rgb {
+            let packed = rgb_live(&comp.inputs, comp.rgb_depth);
+            let (r, g, b) = unpack_rgb(packed, comp.rgb_depth);
+            s.push_str(&format!(
+                "<circle cx=\"{:.1}\" cy=\"{:.1}\" r=\"16\" fill=\"#{:02x}{:02x}{:02x}\" stroke=\"#2b3446\" stroke-width=\"1.5\"/>\n",
+                comp.x + w / 2.0,
+                comp.y + h / 2.0 + 8.0,
+                r,
+                g,
+                b
+            ));
+        }
         s.push_str(&format!(
             "<text x=\"{:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"12\" font-weight=\"bold\" fill=\"#e6edf3\" text-anchor=\"middle\">{}</text>\n",
             comp.x + w / 2.0,
@@ -1217,6 +2214,279 @@ mod tests {
         c.connect(out_pin(i2), in_pin(led, 0)).unwrap();
         assert_eq!(c.wires.len(), 1);
         assert_eq!(c.wires[0].from.comp, i2);
+    }
+
+    #[test]
+    fn new_kinds_simulate() {
+        // CONST-HI is fixed high, CONST-LO fixed low.
+        let mut c = Circuit::empty();
+        let hi = c.add(Kind::ConstHi, 0., 0.);
+        let lo = c.add(Kind::ConstLo, 0., 80.);
+        c.settle(2);
+        assert_eq!(c.pin_value(out_pin(hi)), Some(true));
+        assert_eq!(c.pin_value(out_pin(lo)), Some(false));
+
+        // STEP emits exactly one tick-wide pulse per arm.
+        let mut c = Circuit::empty();
+        let s = c.add(Kind::Step, 0., 0.);
+        let led = c.add(Kind::Led, 200., 0.);
+        c.connect(out_pin(s), in_pin(led, 0)).unwrap();
+        c.settle(2);
+        assert_eq!(c.pin_value(out_pin(s)), Some(false));
+        c.components.get_mut(&s).unwrap().acc_ms = 1; // arm
+        c.tick(80);
+        assert_eq!(c.pin_value(out_pin(s)), Some(true));
+        c.tick(80);
+        assert_eq!(c.pin_value(out_pin(s)), Some(false));
+
+        // SwitchBank copies latched bits to outputs.
+        let mut c = Circuit::empty();
+        let b = c.add(Kind::SwitchBank, 0., 0.);
+        c.components.get_mut(&b).unwrap().sbits = vec![true, false, true, false, false, false, false, false];
+        c.settle(2);
+        assert_eq!(c.pin_value(PinRef { comp: b, side: PinSide::Out, ix: 0 }), Some(true));
+        assert_eq!(c.pin_value(PinRef { comp: b, side: PinSide::Out, ix: 2 }), Some(true));
+        assert_eq!(c.pin_value(PinRef { comp: b, side: PinSide::Out, ix: 1 }), Some(false));
+
+        // Keypad encodes the pressed key + VALID.
+        let mut c = Circuit::empty();
+        let k = c.add(Kind::Keypad, 0., 0.);
+        c.components.get_mut(&k).unwrap().pressed = 6; // key 5 (0-based)
+        c.settle(2);
+        assert_eq!(c.pin_value(PinRef { comp: k, side: PinSide::Out, ix: 0 }), Some(true));
+        assert_eq!(c.pin_value(PinRef { comp: k, side: PinSide::Out, ix: 1 }), Some(false));
+        assert_eq!(c.pin_value(PinRef { comp: k, side: PinSide::Out, ix: 2 }), Some(true));
+        let valid_ix = c.components.get(&k).unwrap().num_outputs() - 1;
+        assert_eq!(
+            c.pin_value(PinRef { comp: k, side: PinSide::Out, ix: valid_ix }),
+            Some(true)
+        );
+
+        // Register follows while WE=1, holds when WE=0.
+        let mut c = Circuit::empty();
+        let inp = c.add(Kind::Input, 0., 0.);
+        let we = c.add(Kind::Input, 0., 80.);
+        let reg = c.add(Kind::Register, 200., 0.);
+        c.components.get_mut(&reg).unwrap().data_w = 1;
+        c.components.get_mut(&reg).unwrap().init_state();
+        c.connect(out_pin(inp), in_pin(reg, 0)).unwrap();
+        c.connect(out_pin(we), in_pin(reg, 1)).unwrap();
+        c.toggle_input(we); // WE=1
+        c.settle(3);
+        assert_eq!(c.pin_value(out_pin(reg)), Some(false));
+        c.toggle_input(inp); // D=1
+        c.settle(3);
+        assert_eq!(c.pin_value(out_pin(reg)), Some(true));
+        c.toggle_input(we); // WE=0, hold
+        c.toggle_input(inp); // D=0
+        c.settle(3);
+        assert_eq!(c.pin_value(out_pin(reg)), Some(true));
+
+        // Counter counts rising edges with enable + reset.
+        let mut c = Circuit::empty();
+        let clk = c.add(Kind::Input, 0., 0.);
+        let ctr = c.add(Kind::Counter, 200., 0.);
+        c.components.get_mut(&ctr).unwrap().data_w = 2;
+        c.components.get_mut(&ctr).unwrap().init_state();
+        assert_eq!(c.components.get(&ctr).unwrap().num_inputs(), 3);
+        // Drive EN=1 directly (skip wiring by setting inputs).
+        c.components.get_mut(&ctr).unwrap().inputs = vec![false, false, true];
+        c.tick(80); // no edge yet
+        assert_eq!(c.pin_value(out_pin(ctr)), Some(false));
+        c.toggle_input(clk);
+        c.connect(out_pin(clk), in_pin(ctr, 0)).unwrap();
+        c.tick(80); // wire propagates; per-step still sees CLK=0
+        c.tick(80); // rising edge -> count=1
+        assert_eq!(c.pin_value(out_pin(ctr)), Some(true));
+        c.tick(80); // still high -> no count
+        assert_eq!(c.pin_value(out_pin(ctr)), Some(true));
+        c.toggle_input(clk);
+        c.tick(80); // propagate low
+        c.tick(80); // per-step sees low, no edge
+        c.toggle_input(clk);
+        c.tick(80); // propagate high
+        c.tick(80); // rising edge -> count=2
+        assert_eq!(c.pin_value(out_pin(ctr)), Some(false));
+        assert_eq!(
+            c.pin_value(PinRef { comp: ctr, side: PinSide::Out, ix: 1 }),
+            Some(true)
+        );
+
+        // RAM write then read.
+        let mut c = Circuit::empty();
+        let ram = c.add(Kind::Ram, 0., 0.);
+        {
+            let r = c.components.get_mut(&ram).unwrap();
+            r.data_w = 4;
+            r.data_h = 2;
+            r.init_state();
+        }
+        // addr=1 (A0), din=1 (D0), WE=1
+        c.components.get_mut(&ram).unwrap().inputs = vec![true, false, true, false, true];
+        c.settle(2);
+        assert_eq!(
+            c.pin_value(PinRef { comp: ram, side: PinSide::Out, ix: 0 }),
+            Some(true)
+        );
+        // WE=0, din=0 -> still reads 1
+        c.components.get_mut(&ram).unwrap().inputs = vec![true, false, false, false, false];
+        c.settle(2);
+        assert_eq!(
+            c.pin_value(PinRef { comp: ram, side: PinSide::Out, ix: 0 }),
+            Some(true)
+        );
+
+        // MUX selects, DEMUX routes.
+        let mut c = Circuit::empty();
+        let m = c.add(Kind::Mux, 0., 0.);
+        c.components.get_mut(&m).unwrap().data_w = 2;
+        c.components.get_mut(&m).unwrap().init_state();
+        c.components.get_mut(&m).unwrap().inputs = vec![false, true, true];
+        c.settle(2);
+        assert_eq!(c.pin_value(out_pin(m)), Some(true));
+        let mut c = Circuit::empty();
+        let d = c.add(Kind::Demux, 0., 0.);
+        c.components.get_mut(&d).unwrap().data_w = 2;
+        c.components.get_mut(&d).unwrap().init_state();
+        c.components.get_mut(&d).unwrap().inputs = vec![true, true];
+        c.settle(2);
+        assert_eq!(
+            c.pin_value(PinRef { comp: d, side: PinSide::Out, ix: 0 }),
+            Some(false)
+        );
+        assert_eq!(
+            c.pin_value(PinRef { comp: d, side: PinSide::Out, ix: 1 }),
+            Some(true)
+        );
+
+        // Adder: 1 + 1 = 0 with carry, zero flag logic.
+        let mut c = Circuit::empty();
+        let a = c.add(Kind::Adder, 0., 0.);
+        c.components.get_mut(&a).unwrap().data_w = 1;
+        c.components.get_mut(&a).unwrap().init_state();
+        // A=1, B=1, SUB=0, CIN=0
+        c.components.get_mut(&a).unwrap().inputs = vec![true, true, false, false];
+        c.settle(2);
+        assert_eq!(c.pin_value(out_pin(a)), Some(false));
+        assert_eq!(
+            c.pin_value(PinRef { comp: a, side: PinSide::Out, ix: 1 }),
+            Some(true) // COUT
+        );
+        // SUB: 1 - 1 = 0, no borrow (COUT=1), ZERO=1
+        c.components.get_mut(&a).unwrap().inputs = vec![true, true, true, false];
+        c.settle(2);
+        assert_eq!(c.pin_value(out_pin(a)), Some(false));
+        assert_eq!(
+            c.pin_value(PinRef { comp: a, side: PinSide::Out, ix: 2 }),
+            Some(true) // ZERO
+        );
+
+        // Shift register: parallel load then shift left.
+        let mut c = Circuit::empty();
+        let sh = c.add(Kind::Shift, 0., 0.);
+        c.components.get_mut(&sh).unwrap().data_w = 2;
+        c.components.get_mut(&sh).unwrap().init_state();
+        // D=01, LD=1
+        c.components.get_mut(&sh).unwrap().inputs = vec![true, false, true, false, false, false];
+        c.settle(2);
+        assert_eq!(c.pin_value(out_pin(sh)), Some(true));
+        // LD=0, SH=1, DIR=0(left), SI=0 -> 10 (one tick = one shift)
+        c.components.get_mut(&sh).unwrap().inputs = vec![false, false, false, true, false, false];
+        c.settle(1);
+        assert_eq!(c.pin_value(out_pin(sh)), Some(false));
+        assert_eq!(
+            c.pin_value(PinRef { comp: sh, side: PinSide::Out, ix: 1 }),
+            Some(true)
+        );
+
+        // Split/Merge are identity.
+        let mut c = Circuit::empty();
+        let sp = c.add(Kind::Split, 0., 0.);
+        c.components.get_mut(&sp).unwrap().inputs = vec![true, false, false, false, false, false, false, false];
+        c.settle(2);
+        assert_eq!(c.pin_value(out_pin(sp)), Some(true));
+
+        // RGB decode: R channel bit set at depth 1.
+        let mut c = Circuit::empty();
+        let rgb = c.add(Kind::Rgb, 0., 0.);
+        c.components.get_mut(&rgb).unwrap().inputs = vec![true, false, false];
+        let packed = rgb_live(&c.components.get(&rgb).unwrap().inputs, 1);
+        let (r, g, b) = unpack_rgb(packed, 1);
+        assert_eq!((r, g, b), (255, 0, 0));
+    }
+
+    #[test]
+    fn new_kinds_serde_defaults() {
+        // New fields default on old saves; new parts roundtrip.
+        let mut c = Circuit::empty();
+        let b = c.add(Kind::SwitchBank, 10., 20.);
+        c.components.get_mut(&b).unwrap().sbits = vec![true; 8];
+        let r = c.add(Kind::Register, 100., 20.);
+        c.components.get_mut(&r).unwrap().sbits = vec![true, false, true, false, false, false, false, false];
+        let json = serde_json::to_string(&c).unwrap();
+        let mut back: Circuit = serde_json::from_str(&json).unwrap();
+        back.rebuild_sim_state();
+        assert_eq!(back.components.get(&b).unwrap().sbits, vec![true; 8]);
+        assert_eq!(back.components.get(&r).unwrap().sbits[2], true);
+        // Legacy JSON without the new fields loads with defaults.
+        let legacy = r#"{"components":{"1":{"id":1,"kind":"And","x":0.0,"y":0.0,"state":false,"period_ms":500,"period_us":500000}},"wires":[],"next_id":2,"tick":0}"#;
+        let mut old: Circuit = serde_json::from_str(legacy).unwrap();
+        old.rebuild_sim_state();
+        assert_eq!(old.components.len(), 1);
+        // RAM contents and color framebuffers persist.
+        let mut c = Circuit::empty();
+        let ram = c.add(Kind::Ram, 0., 0.);
+        {
+            let r = c.components.get_mut(&ram).unwrap();
+            r.data_w = 4;
+            r.data_h = 2;
+            r.init_state();
+            r.ram = vec![true, false, true, true, false, false, false, true];
+        }
+        let m = c.add(Kind::Matrix, 200., 0.);
+        {
+            let mm = c.components.get_mut(&m).unwrap();
+            mm.cdepth = 1;
+            mm.init_state();
+            mm.cframe[0] = 0xFF0000;
+        }
+        let json = serde_json::to_string(&c).unwrap();
+        let mut back: Circuit = serde_json::from_str(&json).unwrap();
+        back.rebuild_sim_state();
+        assert_eq!(back.components.get(&ram).unwrap().ram[2], true);
+        assert_eq!(back.components.get(&m).unwrap().cframe[0], 0xFF0000);
+        assert_eq!(back.components.get(&m).unwrap().num_inputs(), 3 + 3 + 3 + 1);
+    }
+
+    #[test]
+    fn bus_wiring_pairs_pins() {
+        // Bundle wiring connects pin-for-pin in one call.
+        let mut c = Circuit::empty();
+        let bank = c.add(Kind::SwitchBank, 0., 0.);
+        let reg = c.add(Kind::Register, 200., 0.);
+        c.components.get_mut(&bank).unwrap().sbits = vec![true; 8];
+        let n = c
+            .connect_bus(out_pin(bank), in_pin(reg, 0))
+            .expect("bundle wire works");
+        assert_eq!(n, 8);
+        assert_eq!(c.wires.len(), 8);
+        // Raise WE directly (unwired pins keep manual values).
+        c.components.get_mut(&reg).unwrap().inputs[8] = true;
+        c.settle(3);
+        assert_eq!(c.pin_value(out_pin(reg)), Some(true));
+        // Width mismatch is rejected without touching existing wires.
+        let mut c2 = Circuit::empty();
+        let b4 = c2.add(Kind::SwitchBank, 0., 0.);
+        c2.components.get_mut(&b4).unwrap().data_w = 4;
+        c2.components.get_mut(&b4).unwrap().init_state();
+        let r8 = c2.add(Kind::Register, 200., 0.);
+        assert!(c2.connect_bus(out_pin(b4), in_pin(r8, 0)).is_err());
+        assert!(c2.wires.is_empty());
+        // Non-bus pins are not bundle-wireable.
+        let mut c3 = Circuit::empty();
+        let i1 = c3.add(Kind::Input, 0., 0.);
+        let g = c3.add(Kind::And, 200., 0.);
+        assert!(c3.connect_bus(out_pin(i1), in_pin(g, 0)).is_err());
     }
 
     #[test]

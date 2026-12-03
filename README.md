@@ -12,9 +12,13 @@ compile your circuits into reusable ICs, and drive LED matrices and
 
 - **Build circuits** on an infinite, pannable, zoomable canvas (snap-to-grid).
 - **Components**: INPUT toggle, momentary BUTTON, CLOCK (100 ms–5 s, custom
-  speeds via right-click), LED, 4-bit **7-segment** display, addressable
-  **LED matrix** (persistent framebuffer, up to 64×64), and classic
-  **distinctive-shape gates**: AND, OR, NOT, NAND, NOR, XOR, XNOR.
+  speeds via right-click), CONST-HI/LO, STEP pulse, SWITCH/BTN banks,
+  KEYPAD, LED, RGB lamp, 4-bit **7-segment** display, addressable
+  **LED matrix** (persistent framebuffer, up to 64×64, mono or color),
+  classic **distinctive-shape gates** (AND, OR, NOT, NAND, NOR, XOR, XNOR),
+  and datapath parts: REGISTER, COUNTER, RAM (with cell editor — preload
+  it with WE tied low for a ROM), MUX/DEMUX, ADDER/SUB, SHIFT REG,
+  MERGE/SPLIT buses (drag pin→pin to wire a whole bundle at once).
 - **Live simulation** — discrete tick-based propagation (one gate delay per
   tick), so latches, oscillators and clocked circuits behave properly.
   **NO LAG mode** settles gates instantly for combinational circuits.

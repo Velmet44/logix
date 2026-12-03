@@ -33,6 +33,22 @@ pub fn kind_color(kind: crate::circuit::Kind) -> Hsla {
         crate::circuit::Kind::Xnor => 0x5eead4,
         crate::circuit::Kind::Ic => 0xd29922,
         crate::circuit::Kind::Matrix => 0x34d399,
+        crate::circuit::Kind::ConstHi => 0x4ade80,
+        crate::circuit::Kind::ConstLo => 0x64748b,
+        crate::circuit::Kind::Step => 0xfbbf24,
+        crate::circuit::Kind::SwitchBank => 0xf59e0b,
+        crate::circuit::Kind::BtnBank => 0x94a3b8,
+        crate::circuit::Kind::Keypad => 0xfb923c,
+        crate::circuit::Kind::Register => 0x38bdf8,
+        crate::circuit::Kind::Counter => 0x22d3ee,
+        crate::circuit::Kind::Ram => 0xa78bfa,
+        crate::circuit::Kind::Mux => 0x60a5fa,
+        crate::circuit::Kind::Demux => 0xc084fc,
+        crate::circuit::Kind::Adder => 0x2dd4bf,
+        crate::circuit::Kind::Shift => 0x5eead4,
+        crate::circuit::Kind::Merge => 0x93c5fd,
+        crate::circuit::Kind::Split => 0x93c5fd,
+        crate::circuit::Kind::Rgb => 0xf472b6,
     };
     rgb(raw).into()
 }

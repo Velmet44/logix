@@ -165,9 +165,36 @@ impl CompFilter {
         use crate::circuit::Kind;
         match self {
             CompFilter::All => true,
-            CompFilter::Inputs => matches!(kind, Kind::Input | Kind::Button | Kind::Clock),
-            CompFilter::Outputs => matches!(kind, Kind::Led | Kind::Seg | Kind::Matrix),
-            CompFilter::Logic => kind.is_gate(),
+            CompFilter::Inputs => matches!(
+                kind,
+                Kind::Input
+                    | Kind::Button
+                    | Kind::Clock
+                    | Kind::ConstHi
+                    | Kind::ConstLo
+                    | Kind::Step
+                    | Kind::SwitchBank
+                    | Kind::BtnBank
+                    | Kind::Keypad
+            ),
+            CompFilter::Outputs => {
+                matches!(kind, Kind::Led | Kind::Seg | Kind::Matrix | Kind::Rgb)
+            }
+            CompFilter::Logic => {
+                kind.is_gate()
+                    || matches!(
+                        kind,
+                        Kind::Register
+                            | Kind::Counter
+                            | Kind::Ram
+                            | Kind::Mux
+                            | Kind::Demux
+                            | Kind::Adder
+                            | Kind::Shift
+                            | Kind::Split
+                            | Kind::Merge
+                    )
+            }
         }
     }
 
@@ -452,6 +479,8 @@ pub struct LogixApp {
     dialog: Option<IcDialog>,
     clock_menu: Option<ClockMenu>,
     matrix_menu: Option<MatrixMenu>,
+    width_menu: Option<WidthMenu>,
+    ram_editor: Option<RamEditor>,
     last_sim_sig: u64,
     status: SharedString,
     add_offset: usize,
@@ -511,6 +540,65 @@ pub struct MatrixMenu {
     pub typed: String,
 }
 
+/// Width/size configuration popup for the new multi-bit parts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum WidthMode {
+    /// Switch/BtnBank width (1..32).
+    Bank,
+    /// Keypad grid WxH (1..8 each).
+    Keypad,
+    /// RAM cells x data bits.
+    Ram,
+    /// Split/Merge bus width (1..32).
+    Bus,
+    /// Datapath width: register/counter/adder/shift (1..16),
+    /// mux/demux (snapped 2/4/8).
+    Data,
+    /// Rgb bits per channel (1/2/4).
+    RgbDepth,
+    /// Matrix color depth: Mono/1/2/4 bits per channel.
+    MatrixDepth,
+}
+
+impl WidthMode {
+    fn title(self) -> &'static str {
+        match self {
+            WidthMode::Bank => "BANK WIDTH",
+            WidthMode::Keypad => "KEYPAD SIZE",
+            WidthMode::Ram => "RAM SIZE",
+            WidthMode::Bus => "BUS WIDTH",
+            WidthMode::Data => "DATA WIDTH",
+            WidthMode::RgbDepth => "COLOR DEPTH",
+            WidthMode::MatrixDepth => "MATRIX DEPTH",
+        }
+    }
+
+    fn hint(self) -> &'static str {
+        match self {
+            WidthMode::Bank | WidthMode::Bus | WidthMode::Data | WidthMode::RgbDepth => {
+                "type a number…"
+            }
+            WidthMode::Keypad | WidthMode::Ram => "type WxH…",
+            WidthMode::MatrixDepth => "Mono or 1/2/4…",
+        }
+    }
+}
+
+pub struct WidthMenu {
+    pub id: CompId,
+    /// Window position of the popup.
+    pub pos: Point<Pixels>,
+    pub typed: String,
+    pub mode: WidthMode,
+}
+
+/// RAM cell editor overlay (component being edited).
+pub struct RamEditor {
+    pub id: CompId,
+    /// True once the pre-edit undo snapshot has been pushed.
+    pub pushed: bool,
+}
+
 struct DragState {
     /// All components moving with this drag (grabbed one included).
     ids: Vec<CompId>,
@@ -542,6 +630,7 @@ struct WireGeom {
     p0: Point<Pixels>,
     p1: Point<Pixels>,
     hi: bool,
+    bus: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -633,6 +722,8 @@ impl LogixApp {
             dialog: None,
             clock_menu: None,
             matrix_menu: None,
+            width_menu: None,
+            ram_editor: None,
             last_sim_sig: 0,
             status: "Ready".into(),
             add_offset: 0,
@@ -1245,12 +1336,18 @@ impl LogixApp {
             self.context_menu = None;
             self.shortcuts_open = false;
             self.settings_open = false;
+            self.width_menu = None;
+            self.ram_editor = None;
             cx.notify();
             cx.stop_propagation();
             return;
         }
 
-        if self.dialog.is_none() && self.clock_menu.is_none() && self.matrix_menu.is_none() {
+        if self.dialog.is_none()
+            && self.clock_menu.is_none()
+            && self.matrix_menu.is_none()
+            && self.width_menu.is_none()
+        {
             return; // normal key handling
         }
         let mut compile_now = false;
@@ -1361,6 +1458,34 @@ impl LogixApp {
             }
             cx.stop_propagation();
             cx.notify();
+            return;
+        }
+
+        if let Some(menu) = self.width_menu.as_mut() {
+            match key.as_str() {
+                "escape" => {
+                    self.width_menu = None;
+                    self.status = "Size menu closed".into();
+                }
+                "enter" => {
+                    cx.stop_propagation();
+                    self.apply_width_menu(cx);
+                    return;
+                }
+                "backspace" => {
+                    menu.typed.pop();
+                }
+                "space" => {
+                    menu.typed.push(' ');
+                }
+                _ => {
+                    if let Some(t) = typed_text(&k.key_char) {
+                        menu.typed.push_str(t);
+                    }
+                }
+            }
+            cx.stop_propagation();
+            cx.notify();
         }
     }
 
@@ -1412,6 +1537,13 @@ impl LogixApp {
             match self.circuit.components.get(&id).map(|c| c.kind) {
                 Some(Kind::Input) | Some(Kind::Button) => inputs.push(id),
                 Some(Kind::Led) => leds.push(id),
+                Some(
+                    Kind::SwitchBank | Kind::BtnBank | Kind::Keypad | Kind::Step,
+                ) => {
+                    return Err(
+                        "Switch banks, keypads and STEP pulses can't be IC pins — rebuild the selection with plain INPUTs".into(),
+                    )
+                }
                 Some(_) => {}
                 None => return Err("Selection changed — try again".into()),
             }
@@ -1623,6 +1755,100 @@ impl LogixApp {
                     )
                     .into();
                 }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Parse one positive integer from menu text (ignores trailing junk).
+    fn parse_width_number(text: &str) -> Option<u32> {
+        let digits: String = text
+            .trim()
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        let v: u32 = digits.parse().ok()?;
+        if v == 0 {
+            None
+        } else {
+            Some(v)
+        }
+    }
+
+    /// Apply the typed value from the width/size menu.
+    fn apply_width_menu(&mut self, cx: &mut Context<Self>) {
+        let Some(menu) = self.width_menu.take() else {
+            cx.notify();
+            return;
+        };
+        let id = menu.id;
+        let ok: Option<String> = match menu.mode {
+            WidthMode::Bank | WidthMode::Bus | WidthMode::Data | WidthMode::RgbDepth => {
+                Self::parse_width_number(&menu.typed).map(|w| {
+                    let h = self
+                        .circuit
+                        .components
+                        .get(&id)
+                        .map(|c| c.data_h)
+                        .unwrap_or(8);
+                    self.push_undo();
+                    self.circuit.resize_data(id, w, h);
+                    self.mark_dirty();
+                    match menu.mode {
+                        WidthMode::RgbDepth => {
+                            let d = self
+                                .circuit
+                                .components
+                                .get(&id)
+                                .map(|c| c.rgb_depth)
+                                .unwrap_or(1);
+                            format!("Color depth set to {} bit{}", d, if d == 1 { "" } else { "s" })
+                        }
+                        _ => {
+                            let w = self
+                                .circuit
+                                .components
+                                .get(&id)
+                                .map(|c| c.data_w)
+                                .unwrap_or(w);
+                            format!("Width set to {}", w)
+                        }
+                    }
+                })
+            }
+            WidthMode::Keypad | WidthMode::Ram => parse_wxh(&menu.typed).map(|(w, h)| {
+                self.push_undo();
+                self.circuit.resize_data(id, w, h);
+                self.mark_dirty();
+                if menu.mode == WidthMode::Ram {
+                    format!("RAM resized to {}x{}", w, h)
+                } else {
+                    format!("Keypad resized to {}x{}", w, h)
+                }
+            }),
+            WidthMode::MatrixDepth => {
+                let t = menu.typed.trim().to_lowercase();
+                let depth = if t == "mono" || t == "0" {
+                    Some(0)
+                } else {
+                    Self::parse_width_number(&t).map(|d| if d <= 1 { 1 } else if d == 2 { 2 } else { 4 })
+                };
+                depth.map(|d| {
+                    self.push_undo();
+                    self.circuit.set_matrix_depth(id, d);
+                    self.mark_dirty();
+                    if d == 0 {
+                        "Matrix set to mono".to_string()
+                    } else {
+                        format!("Matrix color depth set to {} bits/channel", d)
+                    }
+                })
+            }
+        };
+        match ok {
+            Some(msg) => self.status = msg.into(),
+            None => {
+                self.status = format!("Couldn't parse \"{}\" — try a plain number", menu.typed).into();
             }
         }
         cx.notify();
@@ -1910,6 +2136,42 @@ impl LogixApp {
             .collect()
     }
 
+    /// Bank cell index at a canvas position, if inside the cell strip.
+    fn bank_cell_at(comp: &Component, pos: Point<Pixels>) -> Option<usize> {
+        if !matches!(comp.kind, Kind::SwitchBank | Kind::BtnBank) {
+            return None;
+        }
+        let w = comp.data_w.max(1) as usize;
+        let (bw, _) = comp.size();
+        let lx = f32::from(pos.x) - comp.x;
+        if lx < 8. || lx > bw - 8. {
+            return None;
+        }
+        let ix = ((lx - 8.) / (bw - 16.) * w as f32).floor() as usize;
+        if ix < w { Some(ix) } else { None }
+    }
+
+    /// Keypad key index at a canvas position, if inside the key grid.
+    fn keypad_cell_at(comp: &Component, pos: Point<Pixels>) -> Option<usize> {
+        if comp.kind != Kind::Keypad {
+            return None;
+        }
+        let cols = comp.data_w.max(1) as usize;
+        let rows = comp.data_h.max(1) as usize;
+        let lx = f32::from(pos.x) - comp.x - 8.;
+        let ly = f32::from(pos.y) - comp.y - 22.;
+        if lx < 0. || ly < 0. {
+            return None;
+        }
+        let col = (lx / 34.) as usize;
+        let row = (ly / 34.) as usize;
+        if col < cols && row < rows {
+            Some(row * cols + col)
+        } else {
+            None
+        }
+    }
+
     fn canvas_mouse_up(&mut self, ev: &MouseUpEvent, _w: &mut Window, cx: &mut Context<Self>) {
         if self.is_home() {
             return;
@@ -1971,6 +2233,39 @@ impl LogixApp {
                                 self.status = format!("Clock period: {}", fmt_period_us(us)).into();
                                 self.mark_dirty();
                             }
+                            Kind::Step => {
+                                // Arm a one-tick pulse; it fires on the next
+                                // sim tick. No settle here — settling would
+                                // consume the pulse invisibly.
+                                if let Some(comp) =
+                                    self.circuit.components.get_mut(&grabbed)
+                                {
+                                    comp.acc_ms = 1;
+                                }
+                                self.status = "STEP armed — fires on the next tick".into();
+                                self.mark_dirty();
+                            }
+                            Kind::SwitchBank => {
+                                let cell = self
+                                    .circuit
+                                    .components
+                                    .get(&grabbed)
+                                    .and_then(|comp| Self::bank_cell_at(comp, c));
+                                if let Some(ix) = cell {
+                                    self.push_undo();
+                                    if let Some(comp) =
+                                        self.circuit.components.get_mut(&grabbed)
+                                    {
+                                        if ix < comp.sbits.len() {
+                                            comp.sbits[ix] = !comp.sbits[ix];
+                                        }
+                                    }
+                                    self.status =
+                                        format!("Switch {} toggled", ix + 1).into();
+                                    self.mark_dirty();
+                                    self.settle_now(cx);
+                                }
+                            }
                             _ => {}
                         }
                         // Momentary button: released -> output low again.
@@ -1979,6 +2274,28 @@ impl LogixApp {
                                 comp.state = false;
                                 comp.out = false;
                             }
+                            self.mark_dirty();
+                        }
+                        // Momentary banks/keys: released -> clear held state.
+                        let mut momentary_touched = false;
+                        if let Some(comp) = self.circuit.components.get_mut(&grabbed) {
+                            match comp.kind {
+                                Kind::BtnBank => {
+                                    for b in comp.sbits.iter_mut() {
+                                        momentary_touched |= *b;
+                                        *b = false;
+                                    }
+                                }
+                                Kind::Keypad => {
+                                    if comp.pressed != 0 {
+                                        comp.pressed = 0;
+                                        momentary_touched = true;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        if momentary_touched {
                             self.mark_dirty();
                         }
                     }
@@ -2013,15 +2330,24 @@ impl LogixApp {
                         };
                         if from.side == PinSide::Out && to.side == PinSide::In {
                             let pre = self.circuit.clone();
-                            match self.circuit.connect(from, to) {
-                                Ok(()) => {
+                            let bus = self.circuit.bus_port_of(from).is_some()
+                                && self.circuit.bus_port_of(to).is_some();
+                            let result = if bus {
+                                self.circuit
+                                    .connect_bus(from, to)
+                                    .map(|n| format!("Wired bus ({} wires)", n))
+                            } else {
+                                self.circuit.connect(from, to).map(|_| "Wire connected".into())
+                            };
+                            match result {
+                                Ok(msg) => {
                                     self.undo_stack.push(pre);
                                     if self.undo_stack.len() > Self::UNDO_CAP {
                                         self.undo_stack.remove(0);
                                     }
                                     self.redo_stack.clear();
                                     self.pending_from = None;
-                                    self.status = "Wire connected".into();
+                                    self.status = msg.into();
                                     self.mark_dirty();
                                     self.settle_now(cx);
                                 }
@@ -2078,6 +2404,22 @@ impl LogixApp {
                 comp.state = true;
                 comp.out = true;
             }
+            // Momentary bank cell: pressing latches that bit until release.
+            // Keypad: pressing records the held key until release.
+            let mut touched = false;
+            if comp.kind == Kind::BtnBank {
+                if let Some(cell) = Self::bank_cell_at(comp, c) {
+                    if cell < comp.sbits.len() {
+                        comp.sbits[cell] = true;
+                        touched = true;
+                    }
+                }
+            } else if comp.kind == Kind::Keypad {
+                if let Some(cell) = Self::keypad_cell_at(comp, c) {
+                    comp.pressed = cell + 1;
+                    touched = true;
+                }
+            }
             let mut origins = std::collections::HashMap::new();
             for &mid in &self.selected.clone() {
                 if let Some(m) = self.circuit.components.get(&mid) {
@@ -2092,6 +2434,9 @@ impl LogixApp {
                 origins,
                 undo_committed: false,
             });
+            if touched {
+                self.mark_dirty();
+            }
         }
         cx.stop_propagation();
         cx.notify();
@@ -2127,16 +2472,26 @@ impl LogixApp {
             }
         };
         // Snapshot BEFORE mutating so undo restores the pre-wire state.
+        // Bus ports on both ends wire the whole bundle in one undo step.
         let pre = self.circuit.clone();
-        match self.circuit.connect(from, to) {
-            Ok(()) => {
+        let bus = self.circuit.bus_port_of(from).is_some()
+            && self.circuit.bus_port_of(to).is_some();
+        let result = if bus {
+            self.circuit
+                .connect_bus(from, to)
+                .map(|n| format!("Wired bus ({} wires)", n))
+        } else {
+            self.circuit.connect(from, to).map(|_| "Wire connected".into())
+        };
+        match result {
+            Ok(msg) => {
                 self.undo_stack.push(pre);
                 if self.undo_stack.len() > Self::UNDO_CAP {
                     self.undo_stack.remove(0);
                 }
                 self.redo_stack.clear();
                 self.pending_from = None;
-                self.status = "Wire connected".into();
+                self.status = msg.into();
                 self.mark_dirty();
                 self.settle_now(cx);
             }
@@ -2353,7 +2708,7 @@ impl LogixApp {
             cx.notify();
             return;
         }
-        let (w, h) = kind_size(kind);
+        let (w, h) = default_size(kind);
         let b = self
             .canvas_bounds
             .borrow()
@@ -2462,6 +2817,8 @@ impl LogixApp {
             self.panning_from = None;
             self.clock_menu = None;
             self.matrix_menu = None;
+            self.width_menu = None;
+            self.ram_editor = None;
             self.dialog = None;
             self.undo_stack.clear();
             self.redo_stack.clear();
@@ -2985,6 +3342,8 @@ impl LogixApp {
                 self.dialog = None;
                 self.clock_menu = None;
                 self.matrix_menu = None;
+                self.width_menu = None;
+                self.ram_editor = None;
                 self.project = Some(proj);
                 self.watcher = project::FsWatcher::watch_project(&root).ok();
                 self.refresh_library();
@@ -3061,14 +3420,14 @@ impl LogixApp {
                 let tc = self.circuit.components.get(&w.to.comp)?;
                 let (fx, fy) = fc.pin_at(PinSide::Out, w.from.ix);
                 let (tx, ty) = tc.pin_at(PinSide::In, w.to.ix);
-                let hi = match (&fc.ic, w.from.side) {
-                    (Some(_), PinSide::Out) => fc.outs.get(w.from.ix).copied().unwrap_or(false),
-                    _ => fc.out,
-                };
+                let hi = fc.out_bit(w.from.ix);
+                let bus = fc.pin_is_bus(PinSide::Out, w.from.ix)
+                    || tc.pin_is_bus(PinSide::In, w.to.ix);
                 Some(WireGeom {
                     p0: point(px(fc.x + fx), px(fc.y + fy)),
                     p1: point(px(tc.x + tx), px(tc.y + ty)),
                     hi,
+                    bus,
                 })
             })
             .collect()
@@ -4069,10 +4428,28 @@ impl LogixApp {
                 let is_clock = kind == Some(Kind::Clock);
                 let is_matrix = kind == Some(Kind::Matrix);
                 let is_ic = kind == Some(Kind::Ic);
+                let is_ram = kind == Some(Kind::Ram);
+                let width_mode = kind.and_then(|k| match k {
+                    Kind::SwitchBank | Kind::BtnBank => Some(WidthMode::Bank),
+                    Kind::Keypad => Some(WidthMode::Keypad),
+                    Kind::Ram => Some(WidthMode::Ram),
+                    Kind::Split | Kind::Merge => Some(WidthMode::Bus),
+                    Kind::Register | Kind::Counter | Kind::Mux | Kind::Demux
+                    | Kind::Adder | Kind::Shift => Some(WidthMode::Data),
+                    Kind::Rgb => Some(WidthMode::RgbDepth),
+                    _ => None,
+                });
                 vec![
                     ("Toggle Input".into(), is_input, Self::toggle_comp_ctx as CtxAction),
                     ("Clock Speed…".into(), is_clock, Self::clock_speed_ctx as CtxAction),
                     ("Matrix Size…".into(), is_matrix, Self::matrix_size_ctx as CtxAction),
+                    ("Matrix Depth…".into(), is_matrix, Self::matrix_depth_ctx as CtxAction),
+                    (
+                        "Width…".into(),
+                        width_mode.is_some(),
+                        Self::width_ctx as CtxAction,
+                    ),
+                    ("Edit Cells…".into(), is_ram, Self::ram_edit_ctx as CtxAction),
                     ("Open IC Source".into(), is_ic, Self::open_ic_ctx as CtxAction),
                     (
                         "Convert Selection to IC".into(),
@@ -4111,6 +4488,35 @@ impl LogixApp {
     fn matrix_size_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
         if let CtxTarget::Component(id) = this.context_menu_target() {
             this.open_matrix_menu(id, cx);
+        }
+    }
+    fn matrix_depth_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Component(id) = this.context_menu_target() {
+            this.open_width_menu(id, WidthMode::MatrixDepth, cx);
+        }
+    }
+    fn width_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Component(id) = this.context_menu_target() {
+            let mode = this.circuit.components.get(&id).and_then(|c| match c.kind {
+                Kind::SwitchBank | Kind::BtnBank => Some(WidthMode::Bank),
+                Kind::Keypad => Some(WidthMode::Keypad),
+                Kind::Ram => Some(WidthMode::Ram),
+                Kind::Split | Kind::Merge => Some(WidthMode::Bus),
+                Kind::Register | Kind::Counter | Kind::Mux | Kind::Demux | Kind::Adder
+                | Kind::Shift => Some(WidthMode::Data),
+                Kind::Rgb => Some(WidthMode::RgbDepth),
+                _ => None,
+            });
+            if let Some(mode) = mode {
+                this.open_width_menu(id, mode, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+    fn ram_edit_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Component(id) = this.context_menu_target() {
+            this.open_ram_editor(id, cx);
         }
     }
     fn open_ic_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
@@ -4160,6 +4566,83 @@ impl LogixApp {
         let pos = self.context_menu.map(|m| m.pos).unwrap_or(point(px(400.), px(300.)));
         self.clock_menu = Some(ClockMenu { id, pos, typed: String::new() });
         self.status = "Set the clock speed — Enter applies".into();
+        cx.notify();
+    }
+
+    /// Open the width/size popup for a multi-bit part.
+    fn open_width_menu(&mut self, id: CompId, mode: WidthMode, cx: &mut Context<Self>) {
+        let pos = self.context_menu.map(|m| m.pos).unwrap_or(point(px(400.), px(300.)));
+        self.width_menu = Some(WidthMenu { id, pos, typed: String::new(), mode });
+        self.status = format!("Set the {} — Enter applies", mode.title().to_lowercase()).into();
+        cx.notify();
+    }
+
+    /// Open the RAM cell editor for a component.
+    fn open_ram_editor(&mut self, id: CompId, cx: &mut Context<Self>) {
+        if self.circuit.components.get(&id).map(|c| c.kind) != Some(Kind::Ram) {
+            return;
+        }
+        self.ram_editor = Some(RamEditor { id, pushed: false });
+        self.status = "Click cells to set bits — CLOSE when done".into();
+        cx.notify();
+    }
+
+    /// Toggle one RAM bit from the cell editor (first touch pushes undo).
+    fn toggle_ram_cell(&mut self, id: CompId, addr: usize, bit: usize, cx: &mut Context<Self>) {
+        let touched = self
+            .circuit
+            .components
+            .get(&id)
+            .filter(|c| c.kind == Kind::Ram)
+            .map(|c| {
+                let nb = c.data_h as usize;
+                addr * nb + bit < c.ram.len()
+            })
+            .unwrap_or(false);
+        if !touched {
+            return;
+        }
+        let needs_push = self.ram_editor.as_ref().map(|e| !e.pushed).unwrap_or(false);
+        if needs_push {
+            self.push_undo();
+            if let Some(e) = self.ram_editor.as_mut() {
+                e.pushed = true;
+            }
+        }
+        if let Some(c) = self.circuit.components.get_mut(&id) {
+            let nb = c.data_h as usize;
+            let at = addr * nb + bit;
+            if at < c.ram.len() {
+                let v = !c.ram[at];
+                c.ram[at] = v;
+                self.mark_dirty();
+                self.status = format!("RAM[{:#X}] bit {} = {}", addr, bit, v as u8).into();
+                self.settle_now(cx);
+            }
+        }
+        cx.notify();
+    }
+
+    /// Zero all RAM cells (first touch pushes undo).
+    fn clear_ram(&mut self, id: CompId, cx: &mut Context<Self>) {
+        if self.circuit.components.get(&id).map(|c| c.kind) != Some(Kind::Ram) {
+            return;
+        }
+        let needs_push = self.ram_editor.as_ref().map(|e| !e.pushed).unwrap_or(false);
+        if needs_push {
+            self.push_undo();
+            if let Some(e) = self.ram_editor.as_mut() {
+                e.pushed = true;
+            }
+        }
+        if let Some(c) = self.circuit.components.get_mut(&id) {
+            for b in c.ram.iter_mut() {
+                *b = false;
+            }
+            self.mark_dirty();
+            self.status = "RAM cleared".into();
+            self.settle_now(cx);
+        }
         cx.notify();
     }
 
@@ -5741,6 +6224,147 @@ impl LogixApp {
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
                 }
+                Kind::ConstHi | Kind::ConstLo | Kind::Step => {
+                    let on = match kind {
+                        Kind::ConstHi => true,
+                        Kind::ConstLo => false,
+                        _ => c.out || c.acc_ms > 0,
+                    };
+                    let label = match kind {
+                        Kind::ConstHi => "HI",
+                        Kind::ConstLo => "LO",
+                        _ => "STEP",
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .size_full()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .child(if on { "1" } else { "0" })
+                                .text_size(px((17. * zoom).max(7.)))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col(if on { HIGH } else { LOW })),
+                        )
+                        .child(
+                            div()
+                                .child(label)
+                                .text_size(px((8. * zoom).max(6.)))
+                                .text_color(alpha(col(DIM), 0.7)),
+                        )
+                }
+                Kind::SwitchBank | Kind::BtnBank => {
+                    let w = c.data_w.max(1) as usize;
+                    let round = kind == Kind::BtnBank;
+                    let mut row = div().flex().flex_row().items_center().size_full().gap(px(3.)).px(px(8. * zoom));
+                    for i in 0..w {
+                        let on = c.sbits.get(i).copied().unwrap_or(false);
+                        let cell = div()
+                            .flex_1()
+                            .h(px((30. * zoom).max(10.)))
+                            .bg(col(if on { HIGH } else { LOW }))
+                            .border_1()
+                            .border_color(col(if on { 0x86efac } else { BORDER }));
+                        row = row.child(if round { cell.rounded_full() } else { cell.rounded_sm() });
+                    }
+                    row
+                }
+                Kind::Keypad => {
+                    let cols = c.data_w.max(1) as usize;
+                    let rows = c.data_h.max(1) as usize;
+                    let pressed = c.pressed;
+                    let mut grid = div().flex().flex_col().size_full().gap(px(3.)).p(px(8. * zoom));
+                    for r in 0..rows {
+                        let mut row = div().flex().flex_row().gap(px(3.)).flex_1();
+                        for cc in 0..cols {
+                            let idx = r * cols + cc;
+                            let is_down = pressed == idx + 1;
+                            let label = if cols * rows <= 16 {
+                                format!("{:X}", idx)
+                            } else {
+                                format!("{}", idx)
+                            };
+                            row = row.child(
+                                div()
+                                    .flex_1()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded_sm()
+                                    .bg(col(if is_down { ACCENT } else { PANEL_2 }))
+                                    .border_1()
+                                    .border_color(col(if is_down { ACCENT } else { BORDER }))
+                                    .child(
+                                        div()
+                                            .child(label)
+                                            .text_size(px((11. * zoom).max(6.)))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(col(if is_down { BG } else { TEXT })),
+                                    ),
+                            );
+                        }
+                        grid = grid.child(row);
+                    }
+                    grid
+                }
+                Kind::Register | Kind::Counter | Kind::Ram | Kind::Mux | Kind::Demux
+                | Kind::Adder | Kind::Shift | Kind::Split | Kind::Merge => {
+                    let dims = match kind {
+                        Kind::Ram => format!("{}x{}", c.data_w, c.data_h),
+                        Kind::Mux => format!("{}:1", c.data_w),
+                        Kind::Demux => format!("1:{}", c.data_w),
+                        _ => format!("{}", c.data_w),
+                    };
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .size_full()
+                        .gap(px(1.))
+                        .child(
+                            div()
+                                .child(kind.name())
+                                .text_size(px((12. * zoom).max(7.)))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col(TEXT)),
+                        )
+                        .child(
+                            div()
+                                .child(dims)
+                                .text_size(px((9. * zoom).max(6.)))
+                                .text_color(col(ACCENT)),
+                        )
+                }
+                Kind::Rgb => {
+                    let packed = rgb_live(&c.inputs, c.rgb_depth);
+                    let (rr, gg, bb) = unpack_rgb(packed, c.rgb_depth);
+                    let raw = ((rr as u32) << 16) | ((gg as u32) << 8) | (bb as u32);
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .justify_center()
+                        .size_full()
+                        .gap(px(2.))
+                        .child(
+                            div()
+                                .size(px(30. * zoom))
+                                .rounded_full()
+                                .bg(col(raw))
+                                .border_2()
+                                .border_color(col(BORDER)),
+                        )
+                        .child(
+                            div()
+                                .child("RGB")
+                                .text_size(px((8. * zoom).max(6.)))
+                                .text_color(alpha(col(DIM), 0.7)),
+                        )
+                }
                 Kind::Seg => {
                     let bits = [
                         c.inputs.first().copied().unwrap_or(false),
@@ -5785,12 +6409,13 @@ impl LogixApp {
                 Kind::Matrix => {
                     // Framebuffer display: pixels painted on a canvas
                     let frame = c.frame.clone();
-                    let (mw, mh) = (c.mx_w, c.mx_h);
+                    let cframe = c.cframe.clone();
+                    let (mw, mh, cd) = (c.mx_w, c.mx_h, c.cdepth);
                     div().size_full().child(
                         canvas(
                             move |_, _, _| {},
                             move |bounds, _, window, _| {
-                                paint_matrix(window, bounds, mw, mh, &frame, zoom)
+                                paint_matrix(window, bounds, mw, mh, &frame, &cframe, cd, zoom)
                             },
                         )
                         .absolute()
@@ -5817,7 +6442,15 @@ impl LogixApp {
                 .top(element_pos.y)
                 .w(px(w * zoom))
                 .h(px(h * zoom))
-                .cursor(if kind == Kind::Input || kind == Kind::Clock {
+                .cursor(if matches!(
+                    kind,
+                    Kind::Input
+                        | Kind::Clock
+                        | Kind::Step
+                        | Kind::SwitchBank
+                        | Kind::BtnBank
+                        | Kind::Keypad
+                ) {
                     gpui::CursorStyle::PointingHand
                 } else {
                     gpui::CursorStyle::OpenHand
@@ -5858,11 +6491,7 @@ impl LogixApp {
             // Output pins (right side)
             for ix in 0..c.num_outputs() {
                 let (ox, oy) = c.pin_at(PinSide::Out, ix);
-                let v = if c.ic.is_some() {
-                    c.outs.get(ix).copied().unwrap_or(false)
-                } else {
-                    c.out
-                };
+                let v = c.out_bit(ix);
                 let pref = PinRef {
                     comp: id,
                     side: PinSide::Out,
@@ -5880,6 +6509,51 @@ impl LogixApp {
                         div()
                             .absolute()
                             .left(px(6. * zoom))
+                            .top(px((y * zoom) - 5. * zoom))
+                            .child(
+                                div()
+                                    .child(label)
+                                    .text_size(px((9. * zoom).max(6.)))
+                                    .text_color(alpha(col(DIM), 0.95)),
+                            ),
+                    );
+                }
+            }
+
+            // Multi-bit parts: pin labels from the bus layout.
+            if matches!(
+                kind,
+                Kind::Register
+                    | Kind::Counter
+                    | Kind::Ram
+                    | Kind::Mux
+                    | Kind::Demux
+                    | Kind::Adder
+                    | Kind::Shift
+            ) {
+                for ix in 0..c.num_inputs() {
+                    let (_, y) = c.pin_at(PinSide::In, ix);
+                    let label = c.bus_pin_label(PinSide::In, ix);
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .left(px(6. * zoom))
+                            .top(px((y * zoom) - 5. * zoom))
+                            .child(
+                                div()
+                                    .child(label)
+                                    .text_size(px((9. * zoom).max(6.)))
+                                    .text_color(alpha(col(DIM), 0.95)),
+                            ),
+                    );
+                }
+                for ix in 0..c.num_outputs() {
+                    let (_, y) = c.pin_at(PinSide::Out, ix);
+                    let label = c.bus_pin_label(PinSide::Out, ix);
+                    root = root.child(
+                        div()
+                            .absolute()
+                            .right(px(6. * zoom))
                             .top(px((y * zoom) - 5. * zoom))
                             .child(
                                 div()
@@ -6091,7 +6765,12 @@ fn paint_scene(
         let dx = (f32::from(b.x - a.x) * 0.45).max(24. * zoom);
         let m = point(px(f32::from(a.x) + dx.max(0.)), px((f32::from(a.y) + f32::from(b.y)) * 0.5));
         let color = col(if w.hi { HIGH } else { 0x526180 });
-        let mut pb = PathBuilder::stroke(px((2. * zoom).max(1.2)));
+        let width = if w.bus {
+            px((5. * zoom).max(2.5))
+        } else {
+            px((2. * zoom).max(1.2))
+        };
+        let mut pb = PathBuilder::stroke(width);
         pb.move_to(a);
         pb.curve_to(m, point(px(f32::from(a.x) + dx), px(f32::from(a.y))));
         pb.curve_to(b, point(px(f32::from(b.x) - dx), px(f32::from(b.y))));
@@ -6304,20 +6983,36 @@ mod ui_tests {
         // Search is case-insensitive substring on the display name.
         assert_eq!(filter_kinds("and", CompFilter::All), vec![Kind::And, Kind::Nand]);
         assert_eq!(filter_kinds("MATRIX", CompFilter::All), vec![Kind::Matrix]);
+        assert_eq!(filter_kinds("rgb", CompFilter::All), vec![Kind::Rgb]);
         assert_eq!(filter_kinds("zzz", CompFilter::All), vec![]);
         // Chips partition the palette.
         assert_eq!(
             filter_kinds("", CompFilter::Inputs),
-            vec![Kind::Input, Kind::Button, Kind::Clock]
+            vec![
+                Kind::Input,
+                Kind::Button,
+                Kind::Clock,
+                Kind::ConstHi,
+                Kind::ConstLo,
+                Kind::Step,
+                Kind::SwitchBank,
+                Kind::BtnBank,
+                Kind::Keypad
+            ]
         );
         assert_eq!(
             filter_kinds("", CompFilter::Outputs),
-            vec![Kind::Led, Kind::Seg, Kind::Matrix]
+            vec![Kind::Led, Kind::Seg, Kind::Matrix, Kind::Rgb]
         );
-        assert_eq!(filter_kinds("", CompFilter::Logic).len(), 7);
+        // 7 gates + 9 datapath parts.
+        assert_eq!(filter_kinds("", CompFilter::Logic).len(), 16);
+        assert!(filter_kinds("", CompFilter::Logic).contains(&Kind::Register));
+        assert!(filter_kinds("", CompFilter::Logic).contains(&Kind::Ram));
+        assert!(filter_kinds("", CompFilter::Logic).contains(&Kind::Split));
         // Query + chip combine.
         assert_eq!(filter_kinds("or", CompFilter::Logic), vec![Kind::Or, Kind::Nor, Kind::Xor, Kind::Xnor]);
         assert_eq!(filter_kinds("or", CompFilter::Inputs), vec![]);
+        assert_eq!(filter_kinds("reg", CompFilter::Logic), vec![Kind::Register, Kind::Shift]);
     }
 
     #[test]
@@ -6839,13 +7534,15 @@ fn render_clock_menu(
         )
 }
 
-/// Paints an LED matrix framebuffer.
+/// Paints an LED matrix framebuffer (mono or color).
 fn paint_matrix(
     window: &mut gpui::Window,
     bounds: Bounds<Pixels>,
     w: u32,
     h: u32,
     frame: &[bool],
+    cframe: &[u32],
+    cdepth: u32,
     zoom: f32,
 ) {
     let ox = f32::from(bounds.origin.x);
@@ -6870,7 +7567,19 @@ fn paint_matrix(
 
     for y in 0..h as usize {
         for x in 0..w as usize {
-            let lit = frame.get(y * w as usize + x).copied().unwrap_or(false);
+            let idx = y * w as usize + x;
+            let color = if cdepth == 0 {
+                let lit = frame.get(idx).copied().unwrap_or(false);
+                if lit { 0x4ade80 } else { 0x101c17 }
+            } else {
+                let packed = cframe.get(idx).copied().unwrap_or(0);
+                let (r, g, b) = unpack_rgb(packed, cdepth);
+                if r == 0 && g == 0 && b == 0 {
+                    0x101c17
+                } else {
+                    ((r as u32) << 16) | ((g as u32) << 8) | (b as u32)
+                }
+            };
             window.paint_quad(gpui::quad(
                 Bounds {
                     origin: point(
@@ -6880,7 +7589,7 @@ fn paint_matrix(
                     size: size(px(cell - 2.), px(cell - 2.)),
                 },
                 px(1.),
-                col(if lit { 0x4ade80 } else { 0x101c17 }),
+                col(color),
                 px(0.),
                 gpui::transparent_black(),
                 Default::default(),
@@ -7017,6 +7726,402 @@ fn render_matrix_menu(
                         .child("APPLY"),
                 ),
         )
+}
+
+fn render_width_menu(
+    id: CompId,
+    pos: Point<Pixels>,
+    typed: String,
+    mode: WidthMode,
+    cx: &mut Context<LogixApp>,
+) -> Stateful<Div> {
+    // (label, apply-fn-input): single-number modes carry one u32,
+    // paired modes carry (w, h).
+    let single_presets: &[(&str, u32)] = match mode {
+        WidthMode::Bank | WidthMode::Bus => &[("2", 2), ("4", 4), ("8", 8), ("16", 16), ("32", 32)],
+        WidthMode::Data => &[("1", 1), ("4", 4), ("8", 8), ("16", 16)],
+        WidthMode::RgbDepth => &[("1", 1), ("2", 2), ("4", 4)],
+        _ => &[],
+    };
+    let pair_presets: &[(&str, (u32, u32))] = match mode {
+        WidthMode::Keypad => &[("2x2", (2, 2)), ("4x4", (4, 4)), ("8x8", (8, 8))],
+        WidthMode::Ram => &[("16x8", (16, 8)), ("256x8", (256, 8)), ("1024x8", (1024, 8)), ("64x16", (64, 16))],
+        _ => &[],
+    };
+    let depth_presets: &[(&str, u32)] = match mode {
+        WidthMode::MatrixDepth => &[("Mono", 0), ("1", 1), ("2", 2), ("4", 4)],
+        _ => &[],
+    };
+    let parsed_hint: String = match mode {
+        WidthMode::Bank | WidthMode::Bus | WidthMode::Data | WidthMode::RgbDepth => {
+            match LogixApp::parse_width_number(&typed) {
+                Some(w) => format!("= {}", w),
+                None => "e.g. 8".to_string(),
+            }
+        }
+        WidthMode::Keypad | WidthMode::Ram => match parse_wxh(&typed) {
+            Some((w, h)) => format!("= {}x{}", w, h),
+            None => "e.g. 4x4".to_string(),
+        },
+        WidthMode::MatrixDepth => {
+            let t = typed.trim().to_lowercase();
+            if t == "mono" || t == "0" {
+                "= Mono".to_string()
+            } else {
+                match LogixApp::parse_width_number(&t) {
+                    Some(d) => format!("= {} bits/channel", if d <= 1 { 1 } else if d == 2 { 2 } else { 4 }),
+                    None => "Mono or 1/2/4".to_string(),
+                }
+            }
+        }
+    };
+
+    let mut menu = div()
+        .id("width-menu")
+        .absolute()
+        .left(pos.x)
+        .top(pos.y)
+        .w(px(210.))
+        .flex()
+        .flex_col()
+        .gap_1()
+        .p_2()
+        .rounded_md()
+        .bg(col(PANEL_2))
+        .border_1()
+        .border_color(col(BORDER))
+        .shadow_xl()
+        .child(
+            div()
+                .child(mode.title())
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(col(ACCENT)),
+        );
+    if !single_presets.is_empty() {
+        menu = menu.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(3.))
+                .children(single_presets.iter().map(|(label, w)| {
+                    let w = *w;
+                    div()
+                        .id(("wm-preset", w as usize))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .text_color(col(TEXT))
+                        .bg(alpha(col(0xffffff), 0.07))
+                        .hover(|st| st.bg(alpha(col(0xffffff), 0.16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.push_undo();
+                            if mode == WidthMode::RgbDepth {
+                                let h = this.circuit.components.get(&id).map(|c| c.data_h).unwrap_or(8);
+                                this.circuit.resize_data(id, w, h);
+                                let d = this.circuit.components.get(&id).map(|c| c.rgb_depth).unwrap_or(1);
+                                this.status = format!("Color depth set to {} bit{}", d, if d == 1 { "" } else { "s" }).into();
+                            } else {
+                                let h = this.circuit.components.get(&id).map(|c| c.data_h).unwrap_or(8);
+                                this.circuit.resize_data(id, w, h);
+                                let w = this.circuit.components.get(&id).map(|c| c.data_w).unwrap_or(w);
+                                this.status = format!("Width set to {}", w).into();
+                            }
+                            this.width_menu = None;
+                            this.mark_dirty();
+                            cx.notify();
+                        }))
+                        .child(*label)
+                })),
+        );
+    }
+    if !pair_presets.is_empty() {
+        menu = menu.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(3.))
+                .children(pair_presets.iter().map(|(label, wh)| {
+                    let (w, h) = *wh;
+                    div()
+                        .id(("wm-preset", w as usize * 1000 + h as usize))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .text_color(col(TEXT))
+                        .bg(alpha(col(0xffffff), 0.07))
+                        .hover(|st| st.bg(alpha(col(0xffffff), 0.16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.push_undo();
+                            this.circuit.resize_data(id, w, h);
+                            this.width_menu = None;
+                            this.status = if mode == WidthMode::Ram {
+                                format!("RAM resized to {}x{}", w, h).into()
+                            } else {
+                                format!("Keypad resized to {}x{}", w, h).into()
+                            };
+                            this.mark_dirty();
+                            cx.notify();
+                        }))
+                        .child(*label)
+                })),
+        );
+    }
+    if !depth_presets.is_empty() {
+        menu = menu.child(
+            div()
+                .flex()
+                .flex_wrap()
+                .gap(px(3.))
+                .children(depth_presets.iter().map(|(label, d)| {
+                    let d = *d;
+                    div()
+                        .id(("wm-preset", 5000 + d as usize))
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(10.5))
+                        .cursor_pointer()
+                        .text_color(col(TEXT))
+                        .bg(alpha(col(0xffffff), 0.07))
+                        .hover(|st| st.bg(alpha(col(0xffffff), 0.16)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.push_undo();
+                            this.circuit.set_matrix_depth(id, d);
+                            this.width_menu = None;
+                            this.status = if d == 0 {
+                                "Matrix set to mono".into()
+                            } else {
+                                format!("Matrix color depth set to {} bits/channel", d).into()
+                            };
+                            this.mark_dirty();
+                            cx.notify();
+                        }))
+                        .child(*label)
+                })),
+        );
+    }
+    menu
+        .child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(2.))
+                .child(
+                    div()
+                        .child(mode.hint())
+                        .text_size(px(9.))
+                        .text_color(alpha(col(DIM), 0.9)),
+                )
+                .child(
+                    div()
+                        .id("wm-custom")
+                        .px_2()
+                        .py(px(4.))
+                        .rounded_sm()
+                        .bg(col(0x0d1117))
+                        .border_1()
+                        .border_color(col(ACCENT))
+                        .child(
+                            div()
+                                .child(if typed.is_empty() {
+                                    mode.hint().to_string()
+                                } else {
+                                    format!("{}▏", typed)
+                                })
+                                .text_size(px(12.5))
+                                .text_color(col(if typed.is_empty() { DIM } else { TEXT })),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .child(parsed_hint)
+                .text_size(px(10.))
+                .text_color(col(HIGH)),
+        )
+        .child(
+            div()
+                .flex()
+                .gap_1()
+                .justify_end()
+                .child(
+                    div()
+                        .id("wm-delete")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .text_color(col(TEXT))
+                        .bg(alpha(col(DANGER), 0.2))
+                        .hover(|st| st.bg(alpha(col(DANGER), 0.35)))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.remove_component(id, cx);
+                            this.width_menu = None;
+                        }))
+                        .child("DELETE"),
+                )
+                .child(
+                    div()
+                        .id("wm-apply")
+                        .px_2()
+                        .py(px(2.))
+                        .rounded_sm()
+                        .text_size(px(11.))
+                        .cursor_pointer()
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(col(BG))
+                        .bg(col(HIGH))
+                        .hover(|st| st.bg(alpha(col(HIGH), 0.85)))
+                        .on_click(cx.listener(move |this, _, _, cx| this.apply_width_menu(cx)))
+                        .child("APPLY"),
+                ),
+        )
+}
+
+fn render_ram_editor(
+    id: CompId,
+    cells: u32,
+    bits: u32,
+    ram: &[bool],
+    cx: &mut Context<LogixApp>,
+) -> AnyElement {
+    let na = addr_bits(cells).max(1);
+    let addr_fmt = ((na + 3) / 4).max(2);
+    let mut rows = div().flex().flex_col().gap(px(2.));
+    for addr in 0..cells as usize {
+        let mut row = div()
+            .flex()
+            .flex_row()
+            .items_center()
+            .gap(px(3.))
+            .child(
+                div()
+                    .w(px(44.))
+                    .child(format!("{:01$X}", addr, addr_fmt))
+                    .text_size(px(10.))
+                    .text_color(alpha(col(DIM), 0.9)),
+            );
+        for bit in 0..bits as usize {
+            let at = addr * bits as usize + bit;
+            let on = ram.get(at).copied().unwrap_or(false);
+            row = row.child(
+                div()
+                    .id(("ram-cell", addr * 32 + bit))
+                    .size(px(16.))
+                    .rounded_sm()
+                    .cursor_pointer()
+                    .bg(col(if on { HIGH } else { LOW }))
+                    .border_1()
+                    .border_color(col(if on { 0x86efac } else { BORDER }))
+                    .hover(|s| s.border_color(col(ACCENT)))
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        this.toggle_ram_cell(id, addr, bit, cx);
+                    })),
+            );
+        }
+        rows = rows.child(row);
+    }
+    div()
+        .id("ram-overlay")
+        .absolute()
+        .inset_0()
+        .bg(alpha(col(0x000000), 0.6))
+        .flex()
+        .items_center()
+        .justify_center()
+        .child(
+            div()
+                .id("ram-editor")
+                .w(px(420.))
+                .max_h(px(520.))
+                .flex()
+                .flex_col()
+                .gap_2()
+                .p_4()
+                .rounded_lg()
+                .bg(col(PANEL_2))
+                .border_1()
+                .border_color(col(BORDER))
+                .shadow_xl()
+                .child(
+                    div()
+                        .child(format!("RAM CELLS — {}x{}", cells, bits))
+                        .text_size(px(14.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(col(ACCENT)),
+                )
+                .child(
+                    div()
+                        .child("Click cells to set bits. Data persists with the circuit; tie WE to CONST-LO with preloaded values for a ROM.")
+                        .text_size(px(11.))
+                        .text_color(alpha(col(DIM), 0.8)),
+                )
+                .child(
+                    div()
+                        .id("ram-rows")
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.))
+                        .overflow_y_scroll()
+                        .child(rows)
+                        .on_click(cx.listener(|_, _, _, cx| {
+                            cx.stop_propagation();
+                        })),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .justify_end()
+                        .child(
+                            div()
+                                .id("ram-clear")
+                                .px_3()
+                                .py(px(4.))
+                                .rounded_sm()
+                                .text_size(px(12.))
+                                .cursor_pointer()
+                                .text_color(col(TEXT))
+                                .bg(alpha(col(DANGER), 0.18))
+                                .hover(|st| st.bg(alpha(col(DANGER), 0.3)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.clear_ram(id, cx);
+                                }))
+                                .child("CLEAR"),
+                        )
+                        .child(
+                            div()
+                                .id("ram-close")
+                                .px_3()
+                                .py(px(4.))
+                                .rounded_sm()
+                                .text_size(px(12.))
+                                .cursor_pointer()
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col(BG))
+                                .bg(col(HIGH))
+                                .child("CLOSE (Esc)")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.ram_editor = None;
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .on_click(cx.listener(|_, _, _, cx| {
+                    cx.stop_propagation();
+                })),
+        )
+        .on_click(cx.listener(|this, _, _, cx| {
+            this.ram_editor = None;
+            cx.notify();
+        }))
+        .into_any_element()
 }
 
 fn clamp_pt(p: Point<Pixels>, bounds: Bounds<Pixels>) -> Point<Pixels> {
@@ -7569,6 +8674,18 @@ fn sim_signature(c: &Circuit) -> u64 {
                 h ^= v as u64;
                 h = h.wrapping_mul(0x100000001b3);
             }
+            for &v in &comp.cframe {
+                h ^= v as u64;
+                h = h.wrapping_mul(0x100000001b3);
+            }
+        }
+        for &v in &comp.sbits {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        for &v in &comp.ram {
+            h ^= v as u64;
+            h = h.wrapping_mul(0x100000001b3);
         }
     }
     h
@@ -7680,6 +8797,8 @@ impl Render for LogixApp {
         let menu_open = self.dialog.is_some()
             || self.clock_menu.is_some()
             || self.matrix_menu.is_some()
+            || self.width_menu.is_some()
+            || self.ram_editor.is_some()
             || self.prompt.is_some()
             || self.confirm.is_some()
             || self.context_menu.is_some()
@@ -7693,6 +8812,15 @@ impl Render for LogixApp {
         let shortcuts_overlay = self.shortcuts_open.then(|| self.render_shortcuts_dialog(cx));
         let settings_overlay = self.settings_open.then(|| self.render_settings_dialog(cx));
         let recovery_overlay = self.recovery_pending.then(|| self.render_recovery_dialog(cx));
+        let width_overlay = self
+            .width_menu
+            .as_ref()
+            .map(|m| (m.id, m.pos, m.typed.clone(), m.mode));
+        let ram_overlay = self.ram_editor.as_ref().and_then(|e| {
+            self.circuit.components.get(&e.id).map(|c| {
+                (e.id, c.data_w, c.data_h, c.ram.clone())
+            })
+        });
         div()
             .id("root")
             .key_context(if menu_open { "Dialog" } else { "Logix" })
@@ -7770,6 +8898,12 @@ impl Render for LogixApp {
                     .map(|m| (m.id, m.pos, m.typed.clone())),
                 |root, (id, pos, typed)| root.child(render_matrix_menu(id, pos, typed, cx)),
             )
+            .when_some(width_overlay, |root, (id, pos, typed, mode)| {
+                root.child(render_width_menu(id, pos, typed, mode, cx))
+            })
+            .when_some(ram_overlay, |root, (id, cells, bits, ram)| {
+                root.child(render_ram_editor(id, cells, bits, &ram, cx))
+            })
             .when_some(palette_overlay, |root, overlay| root.child(overlay))
             .when_some(shortcuts_overlay, |root, overlay| root.child(overlay))
             .when_some(settings_overlay, |root, overlay| root.child(overlay))
