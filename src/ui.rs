@@ -132,6 +132,17 @@ pub struct TextPrompt {
 }
 
 /// Left-rail tabs.
+/// Text produced by a keystroke for a text field, if any. Uses the OS-level
+/// typed character (Shift/symbol layers and AltGr already applied) rather
+/// than the physical key name, which only ever matches unmodified keys.
+/// Command combos (Ctrl/Alt/⌘ + key) yield nothing by design.
+fn typed_text(key_char: &Option<String>) -> Option<&str> {
+    match key_char.as_deref() {
+        Some(s) if !s.is_empty() => Some(s),
+        _ => None,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RailTab {
     Explorer,
@@ -890,13 +901,20 @@ impl LogixApp {
                     }
                     cx.notify();
                 }
-                single if single.chars().count() == 1 && !modifier_combo => {
+                "space" => {
                     if let Some(p) = self.prompt.as_mut() {
-                        p.value.push_str(&key);
+                        p.value.push(' ');
                     }
                     cx.notify();
                 }
-                _ => {}
+                _ => {
+                    if let Some(t) = typed_text(&k.key_char) {
+                        if let Some(p) = self.prompt.as_mut() {
+                            p.value.push_str(t);
+                        }
+                        cx.notify();
+                    }
+                }
             }
             cx.stop_propagation();
             return;
@@ -914,13 +932,20 @@ impl LogixApp {
                         SearchField::Ics => self.ic_search.pop(),
                     };
                 }
-                single if single.chars().count() == 1 && !modifier_combo => {
+                "space" => {
                     match field {
-                        SearchField::Components => self.comp_search.push_str(&key),
-                        SearchField::Ics => self.ic_search.push_str(&key),
+                        SearchField::Components => self.comp_search.push(' '),
+                        SearchField::Ics => self.ic_search.push(' '),
                     };
                 }
-                _ => {}
+                _ => {
+                    if let Some(t) = typed_text(&k.key_char) {
+                        match field {
+                            SearchField::Components => self.comp_search.push_str(t),
+                            SearchField::Ics => self.ic_search.push_str(t),
+                        };
+                    }
+                }
             }
             cx.notify();
             cx.stop_propagation();
@@ -961,26 +986,28 @@ impl LogixApp {
                         };
                         buf.pop();
                     }
-                    "space" if !modifier_combo => {
+                    "space" => {
                         let buf = match d.field {
                             0 => &mut d.name,
                             _ => &mut d.desc,
                         };
                         buf.push(' ');
                     }
-                    single if single.chars().count() == 1 && !modifier_combo => {
-                        let buf = match d.field {
-                            0 => &mut d.name,
-                            _ => &mut d.desc,
-                        };
-                        buf.push_str(&key);
+                    _ => {
+                        if let Some(t) = typed_text(&k.key_char) {
+                            let buf = match d.field {
+                                0 => &mut d.name,
+                                _ => &mut d.desc,
+                            };
+                            buf.push_str(t);
+                        } else if !modifier_combo {
+                            cx.stop_propagation(); // swallow plain keys while typing
+                            cx.notify();
+                            return;
+                        } else {
+                            return; // let ctrl combos work as usual
+                        }
                     }
-                    _ if !modifier_combo => {
-                        cx.stop_propagation(); // swallow plain keys while typing
-                        cx.notify();
-                        return;
-                    }
-                    _ => return, // let ctrl combos work as usual
                 }
             }
             cx.stop_propagation();
@@ -1006,10 +1033,14 @@ impl LogixApp {
                 "backspace" => {
                     menu.typed.pop();
                 }
-                single if single.chars().count() == 1 && !modifier_combo => {
-                    menu.typed.push_str(&key);
+                "space" => {
+                    menu.typed.push(' ');
                 }
-                _ => {}
+                _ => {
+                    if let Some(t) = typed_text(&k.key_char) {
+                        menu.typed.push_str(t);
+                    }
+                }
             }
             cx.stop_propagation();
             cx.notify();
@@ -1030,10 +1061,14 @@ impl LogixApp {
                 "backspace" => {
                     menu.typed.pop();
                 }
-                single if single.chars().count() == 1 && !modifier_combo => {
-                    menu.typed.push_str(&key);
+                "space" => {
+                    menu.typed.push(' ');
                 }
-                _ => {}
+                _ => {
+                    if let Some(t) = typed_text(&k.key_char) {
+                        menu.typed.push_str(t);
+                    }
+                }
             }
             cx.stop_propagation();
             cx.notify();
@@ -1380,14 +1415,18 @@ impl LogixApp {
             return;
         }
         // Nothing to track while idling — avoid triggering redraws on hover.
-        if self.dragging.is_none() && self.panning_from.is_none() && self.pending_from.is_none() {
+        if self.dragging.is_none()
+            && self.panning_from.is_none()
+            && self.pending_from.is_none()
+            && self.marquee.is_none()
+        {
             return;
         }
         let Some(c) = self.to_canvas(ev.position) else {
             return;
         };
 
-        let interactive = self.dragging.is_some() || self.panning_from.is_some();
+        let interactive = self.dragging.is_some() || self.panning_from.is_some() || self.marquee.is_some();
         if interactive {
             // Throttle redraws during drags to ~60fps even under high event rates.
             let now = std::time::Instant::now();
