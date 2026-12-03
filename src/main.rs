@@ -22,6 +22,7 @@ actions!(
         ClearCircuit,
         LoadDemo,
         CycleSpeed,
+        CycleTurbo,
         DuplicateSelection,
         CopySelection,
         CutSelection,
@@ -55,6 +56,7 @@ pub fn main() {
             KeyBinding::new("ctrl-a", SelectAll, Some("Logix")),
             KeyBinding::new("c", ConvertSelection, Some("Logix")),
             KeyBinding::new("t", CycleSpeed, Some("Logix")),
+            KeyBinding::new("shift-t", CycleTurbo, Some("Logix")),
             KeyBinding::new("ctrl-shift-c", ClearCircuit, Some("Logix")),
         ]);
 

@@ -15,8 +15,8 @@ use crate::circuit::{compile_ic, ic_size, ic_pin_pos};
 use crate::project::{self, DocKind, IcEntry, Library, Project, Session};
 use crate::{
     CancelPending, ClearCircuit, ConvertSelection, CopySelection, CutSelection, CycleSpeed,
-    DeleteSelection, DuplicateSelection, LoadCircuit, LoadDemo, PasteSelection, SaveCircuit,
-    SelectAll, ToggleRun,
+    CycleTurbo, DeleteSelection, DuplicateSelection, LoadCircuit, LoadDemo, PasteSelection,
+    SaveCircuit, SelectAll, ToggleRun,
 };
 use crate::theme::*;
 
@@ -291,6 +291,7 @@ enum MenuAction {
     ToggleGrid,
     ToggleRun,
     CycleSpeed,
+    CycleTurbo,
     ToggleInstant,
     LoadDemo,
     Clear,
@@ -364,6 +365,8 @@ pub struct LogixApp {
     pan: Point<Pixels>,
     running: bool,
     tick_ms: u64,
+    /// Simulation turbo multiplier: ticks run per loop wake (1, 2, 5, 10, 100).
+    speed_mult: u32,
     instant: bool,
     zoom: f32,
     library: Vec<IcDef>,
@@ -525,6 +528,7 @@ impl LogixApp {
             pan: point(px(0.), px(0.)),
             running: true,
             tick_ms: 80,
+            speed_mult: 1,
             instant: false,
             zoom,
             library: Vec::new(),
@@ -635,9 +639,9 @@ impl LogixApp {
         cx.spawn(async move |this, cx| {
             let mut n: u32 = 0;
             loop {
-                let (running, tick_ms, instant) = this
-                    .update(cx, |a, _| (a.running, a.tick_ms, a.instant))
-                    .unwrap_or((false, 100, false));
+                let (running, tick_ms, instant, speed_mult) = this
+                    .update(cx, |a, _| (a.running, a.tick_ms, a.instant, a.speed_mult))
+                    .unwrap_or((false, 100, false, 1));
                 let dt = if running { tick_ms } else { 60 };
                 cx.background_executor()
                     .timer(std::time::Duration::from_millis(dt))
@@ -645,10 +649,12 @@ impl LogixApp {
                 if this
                     .update(cx, |a, cx| {
                         if a.running && !a.is_home() {
-                            if instant {
-                                a.circuit.tick_instant(a.tick_ms);
-                            } else {
-                                a.circuit.tick(a.tick_ms);
+                            for _ in 0..speed_mult.max(1) {
+                                if instant {
+                                    a.circuit.tick_instant(a.tick_ms);
+                                } else {
+                                    a.circuit.tick(a.tick_ms);
+                                }
                             }
                             // Only redraw when any signal actually changed —
                             // keeps static circuits perfectly idle.
@@ -1875,6 +1881,31 @@ impl LogixApp {
         self.do_cycle_speed(cx);
     }
 
+    fn cycle_turbo(&mut self, _: &CycleTurbo, _w: &mut Window, cx: &mut Context<Self>) {
+        self.do_cycle_turbo(cx);
+    }
+
+    /// Cycle the simulation turbo multiplier: 1x -> 2x -> 5x -> 10x -> 100x.
+    fn do_cycle_turbo(&mut self, cx: &mut Context<Self>) {
+        const MULTS: [u32; 5] = [1, 2, 5, 10, 100];
+        let ix = MULTS
+            .iter()
+            .position(|m| *m >= self.speed_mult)
+            .map(|p| (p + 1) % MULTS.len())
+            .unwrap_or(0);
+        self.speed_mult = MULTS[ix];
+        self.status = format!(
+            "Sim turbo: \u{d7}{} ({} ticks per frame)",
+            MULTS[ix], MULTS[ix]
+        )
+        .into();
+        cx.notify();
+    }
+
+    fn turbo_label(&self) -> String {
+        format!("\u{d7}{}", self.speed_mult)
+    }
+
     fn do_cycle_speed(&mut self, cx: &mut Context<Self>) {
         // Ascending so `first ms >= current` + 1 cycles FAST -> NORM -> SLOW.
         const SPEEDS: [(&str, u64); 3] = [("FAST", 30), ("NORM", 80), ("SLOW", 200)];
@@ -2897,6 +2928,7 @@ impl LogixApp {
             MenuId::Simulate => {
                 items.push(it(if self.running { "Pause" } else { "Run" }, "Space", true, MenuAction::ToggleRun));
                 items.push(it("Tick Speed", "T", true, MenuAction::CycleSpeed));
+                items.push(it("Sim Turbo \u{d7}N", "shift-T", true, MenuAction::CycleTurbo));
                 items.push(it(if self.instant { "✓ No-Lag Mode" } else { "No-Lag Mode" }, "", true, MenuAction::ToggleInstant));
                 items.push(it("Load Demo Circuit", "Ctrl+D", no_home, MenuAction::LoadDemo));
                 items.push(it("Clear Canvas", "", no_home, MenuAction::Clear));
@@ -3006,6 +3038,7 @@ impl LogixApp {
             }
             MenuAction::ToggleRun => self.do_toggle_run(cx),
             MenuAction::CycleSpeed => self.do_cycle_speed(cx),
+            MenuAction::CycleTurbo => self.do_cycle_turbo(cx),
             MenuAction::ToggleInstant => {
                 self.instant = !self.instant;
                 self.status = if self.instant {
@@ -4139,6 +4172,29 @@ impl LogixApp {
             .child(self.tool_button("btn-speed", speed_label, ButtonStyle::Default, cx, |this, cx| {
                 this.do_cycle_speed(cx);
             }))
+            .child(
+                {
+                    let turbo_label: &'static str = match self.speed_mult {
+                        2 => "\u{d7}2",
+                        5 => "\u{d7}5",
+                        10 => "\u{d7}10",
+                        100 => "\u{d7}100",
+                        _ => "\u{d7}1",
+                    };
+                    let style = if self.speed_mult > 1 {
+                        ButtonStyle::Primary
+                    } else {
+                        ButtonStyle::Default
+                    };
+                    self.tool_button(
+                        "btn-turbo",
+                        turbo_label,
+                        style,
+                        cx,
+                        |this, cx| this.do_cycle_turbo(cx),
+                    )
+                }
+            )
             .child(self.tool_button(
                 "btn-nolag",
                 if self.instant { "NO LAG" } else { "DELAY" },
@@ -6401,6 +6457,7 @@ impl Render for LogixApp {
             .on_action(cx.listener(Self::cancel_pending))
             .on_action(cx.listener(Self::toggle_run))
             .on_action(cx.listener(Self::cycle_speed))
+            .on_action(cx.listener(Self::cycle_turbo))
             .on_action(cx.listener(Self::clear_circuit))
             .on_action(cx.listener(Self::load_demo))
             .on_action(cx.listener(Self::save_circuit))
