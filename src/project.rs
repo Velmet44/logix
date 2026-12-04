@@ -317,6 +317,22 @@ pub fn load_circuit_doc(path: &Path) -> Result<CircuitDoc, String> {
     Ok(CircuitDoc { id: uuid::Uuid::new_v4().to_string(), name: stem_name(path), circuit })
 }
 
+/// Does this file look like a circuit document rather than an unrelated JSON
+/// file (`package.json`, `tsconfig.json`, …)?
+///
+/// Used only after `load_circuit_doc` failed: a malformed circuit keeps its
+/// parse error, while a plain JSON file can be handed to the OS.
+pub fn looks_like_circuit_json(path: &Path) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else { return false };
+    let Ok(value) = serde_json::from_str::<serde_json::Value>(&text) else { return false };
+    let Some(obj) = value.as_object() else { return false };
+    if obj.contains_key("components") {
+        return true;
+    }
+    obj.get("kind").and_then(|k| k.as_str()) == Some("logix-circuit")
+        && obj.get("circuit").map(|c| c.is_object()).unwrap_or(false)
+}
+
 pub fn save_circuit_doc(path: &Path, doc: &CircuitDoc) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         if !parent.as_os_str().is_empty() {
@@ -901,6 +917,34 @@ mod tests {
         assert!(tree.entries.iter().any(|e| e.kind == Some(DocKind::Other)));
         // dirs sort before files
         assert!(tree.entries[0].is_dir);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doc_kind_and_legacy_json_detection() {
+        assert_eq!(doc_kind_for(Path::new("a.lcr")), Some(DocKind::Circuit));
+        assert_eq!(doc_kind_for(Path::new("a.LCR")), Some(DocKind::Circuit));
+        assert_eq!(doc_kind_for(Path::new("a.lic")), Some(DocKind::Ic));
+        assert_eq!(doc_kind_for(Path::new("project.json")), Some(DocKind::Other));
+        assert_eq!(doc_kind_for(Path::new("README.md")), None);
+        assert_eq!(doc_kind_for(Path::new("notes.txt")), None);
+
+        let dir = tmp_root("legacy-json");
+        let pkg = dir.join("package.json");
+        std::fs::write(&pkg, r#"{"name":"demo","version":"1.0.0"}"#).unwrap();
+        assert!(!looks_like_circuit_json(&pkg));
+
+        let bare = dir.join("old.json");
+        std::fs::write(&bare, r#"{"components":{},"wires":[]}"#).unwrap();
+        assert!(looks_like_circuit_json(&bare));
+
+        let envelope = dir.join("env.json");
+        std::fs::write(
+            &envelope,
+            r#"{"kind":"logix-circuit","version":1,"id":"x","name":"x","circuit":{"components":{},"wires":[]}}"#,
+        )
+        .unwrap();
+        assert!(looks_like_circuit_json(&envelope));
         let _ = std::fs::remove_dir_all(&dir);
     }
 

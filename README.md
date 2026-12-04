@@ -78,6 +78,10 @@ Open them from **Try Sample Projects** on the Start page, or import an `.lpr`
 manually with File → Import Project. Each pack includes a `README.md` tutorial;
 the Markdown sources live in `demos/samples/readmes/`.
 
+In the project explorer, clicking a file Logix cannot edit — a README, notes,
+image, archive, or `project.json` — opens it in your system's default
+application, just like double-clicking it in your file manager.
+
 ## Building
 
 ```bat

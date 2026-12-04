@@ -2919,26 +2919,61 @@ impl LogixApp {
     }
 
     /// Open any supported file by extension (`.lcr` circuits incl. legacy
-    /// `.json`, `.lic` editable ICs).
+    /// `.json`, `.lic` editable ICs). Anything else is handed to the OS
+    /// default application, matching a double-click in the file manager.
     fn open_path(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("").to_lowercase();
-        if ext == project::IC_EXT {
-            match project::load_ic_doc(&path) {
+        match project::doc_kind_for(&path) {
+            Some(DocKind::Ic) => match project::load_ic_doc(&path) {
                 Ok(doc) => self.open_ic_doc(path, doc, cx),
                 Err(e) => {
                     self.status = format!("Couldn't open IC: {e}").into();
                     cx.notify();
                 }
-            }
+            },
+            Some(DocKind::Circuit) => match project::load_circuit_doc(&path) {
+                Ok(doc) => self.open_circuit_doc(path, doc, cx),
+                Err(e) => {
+                    // A `.json` file in a project is often unrelated
+                    // (package.json, tsconfig.json, …). Only fall back to the
+                    // OS when it doesn't look like a circuit, so a malformed
+                    // circuit still reports its parse error.
+                    let is_json = path
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .map(|e| e.eq_ignore_ascii_case("json"))
+                        .unwrap_or(false);
+                    if is_json && !project::looks_like_circuit_json(&path) {
+                        self.open_external(path, cx);
+                    } else {
+                        self.status = format!("Couldn't open: {e}").into();
+                        cx.notify();
+                    }
+                }
+            },
+            _ => self.open_external(path, cx),
+        }
+    }
+
+    /// Hand a file Logix cannot edit to the OS default application.
+    fn open_external(&mut self, path: PathBuf, cx: &mut Context<Self>) {
+        let name = path.file_name().and_then(|s| s.to_str()).unwrap_or("file").to_string();
+        if !path.is_file() {
+            self.status = format!("{name} no longer exists").into();
+            cx.notify();
             return;
         }
-        match project::load_circuit_doc(&path) {
-            Ok(doc) => self.open_circuit_doc(path, doc, cx),
+        match crate::os_open::open_in_default_app(&path) {
+            Ok(crate::os_open::OpenOutcome::Opened) => {
+                self.status = format!("Opened {name} in your default app").into();
+            }
+            Ok(crate::os_open::OpenOutcome::Cancelled) => {
+                self.status = "Open cancelled".into();
+            }
             Err(e) => {
-                self.status = format!("Couldn't open: {e}").into();
-                cx.notify();
+                self.status = format!("Couldn't open {name}: {e}").into();
             }
         }
+        cx.notify();
     }
 
     fn open_ic_doc(&mut self, path: PathBuf, doc: project::IcDoc, cx: &mut Context<Self>) {
@@ -6069,19 +6104,6 @@ impl LogixApp {
                             } else {
                                 this.collapsed_dirs.insert(rel.clone());
                             }
-                            cx.notify();
-                            return;
-                        }
-                        let openable = matches!(
-                            row.kind,
-                            Some(crate::project::DocKind::Circuit) | Some(crate::project::DocKind::Ic)
-                        );
-                        if !openable {
-                            this.status = if rel.file_name().and_then(|s| s.to_str()) == Some(project::PROJECT_MANIFEST) {
-                                "Project manifest — circuits and ICs live alongside it".into()
-                            } else {
-                                format!("{} doesn't open in Logix (only .lcr and .lic do)", rel.to_string_lossy()).into()
-                            };
                             cx.notify();
                             return;
                         }

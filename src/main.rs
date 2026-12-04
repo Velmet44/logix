@@ -2,6 +2,7 @@
 // Hide the console window in release builds on Windows.
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 mod circuit;
+mod os_open;
 mod project;
 mod samples;
 #[cfg(test)]
@@ -44,14 +45,21 @@ actions!(
     ]
 );
 
+/// First non-flag command-line argument that names an existing file.
+///
+/// Accepts any extension: "Open with Logix" on a README or PDF reaches
+/// `LogixApp::open_path`, which hands unsupported files to the OS.
+fn first_file_arg(args: &[String]) -> Option<std::path::PathBuf> {
+    args.iter()
+        .skip(1)
+        .find(|a| !a.starts_with('-') && std::path::Path::new(a).is_file())
+        .map(std::path::PathBuf::from)
+}
+
 pub fn main() {
     let args: Vec<String> = std::env::args().collect();
     let demo = args.iter().any(|a| a == "--demo");
-    let open_file: Option<std::path::PathBuf> = args
-        .iter()
-        .filter(|a| a.ends_with(".json") && !a.starts_with('-'))
-        .next()
-        .map(std::path::PathBuf::from);
+    let open_file = first_file_arg(&args);
     Application::new().run(move |cx| {
         cx.bind_keys([
             KeyBinding::new("backspace", DeleteSelection, Some("Logix")),
@@ -100,4 +108,48 @@ pub fn main() {
         cx.on_window_closed(|cx| cx.quit()).detach();
         cx.activate(true);
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::first_file_arg;
+    use std::path::PathBuf;
+
+    fn temp_path(tag: &str) -> PathBuf {
+        std::env::temp_dir().join(format!("logix-args-{}-{tag}", std::process::id()))
+    }
+
+    #[test]
+    fn first_file_arg_accepts_any_extension() {
+        let dir = temp_path("ext");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let readme = dir.join("README.md");
+        std::fs::write(&readme, "# hi").unwrap();
+
+        let args = vec![
+            "logix".to_string(),
+            "--demo".to_string(),
+            readme.to_string_lossy().to_string(),
+        ];
+        assert_eq!(first_file_arg(&args), Some(readme));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn first_file_arg_ignores_directories_and_flags() {
+        let dir = temp_path("dir");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let args = vec![
+            "logix".to_string(),
+            "--demo".to_string(),
+            dir.to_string_lossy().to_string(),
+        ];
+        assert_eq!(first_file_arg(&args), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
