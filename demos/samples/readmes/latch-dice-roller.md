@@ -10,8 +10,8 @@ A digital die that spins while you hold **ROLL** and freezes on release.
 4. Press **RESET** to send the internal counter back to 0.
 5. Click the **CLOCK** to change the spin speed.
 
-**ROLL** is the **BTN** below the three clamp gates. **RESET** is the **BTN**
-under the counter on the left.
+The controls are labeled **ROLL** and **RESET** on the canvas. The LED labeled
+**SPIN** pulses while the die is rolling.
 
 ## How it works
 
@@ -24,8 +24,8 @@ under the counter on the left.
   in-flight 6 is turned into 0 *before* it reaches the register. The die only
   ever stores 0–5.
 - A 3-bit **ADDER** adds 1, turning the stored 0–5 into a display value of 1–6.
-- The 7-segment display shows the result. The LED on the clock shows it
-  spinning while ROLL is held.
+- The 7-segment display shows the result. The **SPIN** LED pulses while ROLL
+  is held.
 
 ## Build it yourself
 

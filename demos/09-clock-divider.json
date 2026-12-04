@@ -91,6 +91,7 @@
    "kind": "Led",
    "x": 980,
    "y": 380,
+   "label": "/2",
    "state": false
   },
   "14": {
@@ -168,6 +169,7 @@
    "kind": "Led",
    "x": 1760,
    "y": 380,
+   "label": "/4",
    "state": false
   }
  },

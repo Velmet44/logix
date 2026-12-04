@@ -1,8 +1,8 @@
 # Smart Traffic Light
 
 A four-phase traffic controller built from a 2-bit counter and a small gate
-decoder. Two RGB lamps show the north-south and east-west lights, and the
-7-segment display shows the current phase number.
+decoder. Two RGB lamps labeled **NS** and **EW** show the north-south and
+east-west lights, and the 7-segment display shows the current phase number.
 
 ## Try it
 
@@ -12,8 +12,8 @@ decoder. Two RGB lamps show the north-south and east-west lights, and the
 4. Press **RESET** to jump back to phase 0 (north-south green).
 5. Click the **CLOCK** to cycle through faster and slower periods.
 
-The controls are on the left: **RUN** is the 1/0 **IN** toggle, and **RESET** is
-the **BTN** directly below it.
+The controls are labeled **RUN** and **RESET** on the canvas. The LED labeled
+**CLK** pulses with the clock.
 
 ## What you should see
 

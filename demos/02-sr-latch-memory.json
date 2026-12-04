@@ -5,6 +5,7 @@
    "kind": "Button",
    "x": 80,
    "y": 140,
+   "label": "SET",
    "state": false
   },
   "2": {
@@ -12,6 +13,7 @@
    "kind": "Button",
    "x": 80,
    "y": 300,
+   "label": "RESET",
    "state": false
   },
   "3": {
@@ -47,6 +49,7 @@
    "kind": "Led",
    "x": 560,
    "y": 220,
+   "label": "Q",
    "state": false
   }
  },

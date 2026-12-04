@@ -77,6 +77,12 @@ fn set_input(c: &mut Circuit, id: CompId, on: bool) {
     }
 }
 
+fn label(c: &mut Circuit, id: CompId, text: &str) {
+    if let Some(comp) = c.components.get_mut(&id) {
+        comp.label = text.into();
+    }
+}
+
 /// Sample a wire the same way `ui::wire_points` draws it, so layout checks
 /// see the curves the user sees.
 fn wire_samples(a: (f32, f32), b: (f32, f32)) -> Vec<(f32, f32)> {
@@ -152,6 +158,41 @@ fn sample_wires_avoid_parts() {
             hits.join("\n")
         );
     }
+}
+
+fn check_demo_labels(c: &Circuit, path: &Path) {
+    for comp in c.components.values() {
+        if matches!(comp.kind, Kind::Input | Kind::Button | Kind::Led | Kind::Rgb) {
+            assert!(
+                !comp.label.trim().is_empty(),
+                "{}: {:?} #{} has no label",
+                path.display(),
+                comp.kind,
+                comp.id
+            );
+        }
+        if let Some(ic) = &comp.ic {
+            check_demo_labels(&ic.inner, path);
+        }
+    }
+}
+
+#[test]
+fn demo_inputs_are_labeled() {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("demos");
+    let mut checked = 0;
+    for entry in std::fs::read_dir(&dir).unwrap() {
+        let path = entry.unwrap().path();
+        if path.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        let circuit: Circuit = serde_json::from_str(&text)
+            .unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        check_demo_labels(&circuit, &path);
+        checked += 1;
+    }
+    assert!(checked >= 10, "expected the demo pack, found {checked} JSON files");
 }
 
 fn set_clock(c: &mut Circuit, id: CompId, ms: u64) {
@@ -261,6 +302,11 @@ fn build_traffic_light() -> (Circuit, TrafficIds) {
 
     set_clock(&mut c, clock, 1000);
     set_input(&mut c, run, true);
+    label(&mut c, blink, "CLK");
+    label(&mut c, run, "RUN");
+    label(&mut c, reset, "RESET");
+    label(&mut c, ns_rgb, "NS");
+    label(&mut c, ew_rgb, "EW");
 
     // Clock / counter control.
     wire(&mut c, clock, 0, blink, 0);
@@ -457,6 +503,9 @@ fn build_lock() -> (Circuit, LockIds) {
     set_bank(&mut c, sw1, 13);
     set_bank(&mut c, sw2, 7);
     set_bank(&mut c, sw3, 11);
+    label(&mut c, clear, "CLEAR");
+    label(&mut c, submit, "CHECK");
+    label(&mut c, status, "STATUS");
 
     // Keypad -> counter clock and demux data. VALID is the demux data input,
     // so every write enable is low while no key is held.
@@ -636,6 +685,9 @@ fn build_dice() -> (Circuit, DiceIds) {
     width(&mut c, reg, 3);
     width(&mut c, adder, 3);
     set_clock(&mut c, clock, 120);
+    label(&mut c, spin_led, "SPIN");
+    label(&mut c, roll, "ROLL");
+    label(&mut c, reset, "RESET");
 
     wire(&mut c, clock, 0, spin_led, 0);
     wire(&mut c, clock, 0, counter, 0);

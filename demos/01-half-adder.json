@@ -5,6 +5,7 @@
    "kind": "Input",
    "x": 80,
    "y": 120,
+   "label": "A",
    "state": true
   },
   "2": {
@@ -12,6 +13,7 @@
    "kind": "Input",
    "x": 80,
    "y": 240,
+   "label": "B",
    "state": false
   },
   "3": {
@@ -33,6 +35,7 @@
    "kind": "Led",
    "x": 540,
    "y": 130,
+   "label": "SUM",
    "state": false
   },
   "6": {
@@ -40,6 +43,7 @@
    "kind": "Led",
    "x": 540,
    "y": 270,
+   "label": "CARRY",
    "state": false
   }
  },

@@ -67,6 +67,9 @@ in releases) contains 9 circuits to LOAD, plus `demo-circuit.json`:
 
 or run one demo directly: `logix demos/02-sr-latch-memory.json`
 
+Demo inputs and outputs are labeled on the canvas (`A`, `B`, `SET`, `RESET`,
+`SUM`, `CARRY`, …), so every control is identifiable at a glance.
+
 It also contains Tier 1 sample **project packs** under `demos/samples/`:
 
 `smart-traffic-light` · `electronic-combination-lock` · `latch-dice-roller`

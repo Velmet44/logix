@@ -197,6 +197,17 @@ mod tests {
             let circuit = load(sample);
             assert!(!circuit.components.is_empty(), "{} has parts", sample.slug);
             assert!(!circuit.wires.is_empty(), "{} has wires", sample.slug);
+            for comp in circuit.components.values() {
+                if matches!(comp.kind, Kind::Input | Kind::Button | Kind::Led | Kind::Rgb) {
+                    assert!(
+                        !comp.label.trim().is_empty(),
+                        "{}: {:?} #{} has no label",
+                        sample.slug,
+                        comp.kind,
+                        comp.id
+                    );
+                }
+            }
         }
     }
 

@@ -15,6 +15,7 @@
    "kind": "Input",
    "x": 80,
    "y": 90,
+   "label": "X0",
    "state": false
   },
   "3": {
@@ -22,6 +23,7 @@
    "kind": "Input",
    "x": 80,
    "y": 136,
+   "label": "X1",
    "state": false
   },
   "4": {
@@ -29,6 +31,7 @@
    "kind": "Input",
    "x": 80,
    "y": 182,
+   "label": "X2",
    "state": false
   },
   "5": {
@@ -36,6 +39,7 @@
    "kind": "Input",
    "x": 80,
    "y": 228,
+   "label": "Y0",
    "state": false
   },
   "6": {
@@ -43,6 +47,7 @@
    "kind": "Input",
    "x": 80,
    "y": 274,
+   "label": "Y1",
    "state": false
   },
   "7": {
@@ -50,6 +55,7 @@
    "kind": "Input",
    "x": 80,
    "y": 320,
+   "label": "Y2",
    "state": false
   },
   "8": {
@@ -57,6 +63,7 @@
    "kind": "Input",
    "x": 80,
    "y": 420,
+   "label": "DATA",
    "state": false
   },
   "9": {
@@ -64,6 +71,7 @@
    "kind": "Button",
    "x": 80,
    "y": 500,
+   "label": "WRITE",
    "state": false
   }
  },

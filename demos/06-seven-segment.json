@@ -12,6 +12,7 @@
    "kind": "Input",
    "x": 80,
    "y": 90,
+   "label": "D0",
    "state": false
   },
   "3": {
@@ -19,6 +20,7 @@
    "kind": "Input",
    "x": 80,
    "y": 160,
+   "label": "D1",
    "state": true
   },
   "4": {
@@ -26,6 +28,7 @@
    "kind": "Input",
    "x": 80,
    "y": 230,
+   "label": "D2",
    "state": true
   },
   "5": {
@@ -33,6 +36,7 @@
    "kind": "Input",
    "x": 80,
    "y": 300,
+   "label": "D3",
    "state": false
   }
  },

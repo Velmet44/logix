@@ -5,6 +5,7 @@
    "kind": "Input",
    "x": 80,
    "y": 100,
+   "label": "A",
    "state": true,
    "period_ms": 500
   },
@@ -13,6 +14,7 @@
    "kind": "Input",
    "x": 80,
    "y": 200,
+   "label": "B",
    "state": false,
    "period_ms": 500
   },
@@ -53,6 +55,7 @@
    "kind": "Led",
    "x": 480,
    "y": 110,
+   "label": "XOR",
    "state": false,
    "period_ms": 500
   },
@@ -61,6 +64,7 @@
    "kind": "Led",
    "x": 480,
    "y": 230,
+   "label": "AND",
    "state": false,
    "period_ms": 500
   },
@@ -69,6 +73,7 @@
    "kind": "Led",
    "x": 480,
    "y": 380,
+   "label": "NCLK",
    "state": false,
    "period_ms": 500
   },
@@ -77,6 +82,7 @@
    "kind": "Button",
    "x": 80,
    "y": 520,
+   "label": "SET",
    "state": false,
    "period_ms": 500
   },
@@ -85,6 +91,7 @@
    "kind": "Button",
    "x": 80,
    "y": 640,
+   "label": "RESET",
    "state": false,
    "period_ms": 500
   },
@@ -125,6 +132,7 @@
    "kind": "Led",
    "x": 520,
    "y": 550,
+   "label": "Q",
    "state": false,
    "period_ms": 500
   }

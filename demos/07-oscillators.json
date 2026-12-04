@@ -12,6 +12,7 @@
    "kind": "Led",
    "x": 420,
    "y": 120,
+   "label": "OSC",
    "state": false
   },
   "3": {
@@ -28,6 +29,7 @@
    "kind": "Led",
    "x": 420,
    "y": 260,
+   "label": "1s",
    "state": false
   },
   "5": {
@@ -44,6 +46,7 @@
    "kind": "Led",
    "x": 420,
    "y": 400,
+   "label": "200ms",
    "state": false
   },
   "7": {
@@ -60,6 +63,7 @@
    "kind": "Led",
    "x": 420,
    "y": 540,
+   "label": "100ms",
    "state": false
   }
  },

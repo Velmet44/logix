@@ -1,19 +1,18 @@
 # Electronic Combination Lock
 
 A four-digit keypad lock. Enter the secret code, press **CHECK**, and the
-status lamp turns green and stays green. The secret code is **7-3-9-5**.
+**STATUS** lamp turns green and stays green. The secret code is **7-3-9-5**.
 
 ## Try it
 
 1. Press **CLEAR** to reset the entry position and lock the lamp.
 2. Press and release **7**, **3**, **9**, **5** on the keypad, in that order.
-3. Press **CHECK**. The status lamp turns green and latches on.
+3. Press **CHECK**. The **STATUS** lamp turns green and latches on.
 4. Release **CHECK** — the lamp stays green.
 5. Press **CLEAR** to lock it again, then try a wrong code such as 7-3-9-4.
 
-The two **BTN** parts are the controls: **CLEAR** sits below the counter on the
-far left, and **CHECK** is the lone button at the bottom right, next to the
-status lamp.
+The controls are labeled **CLEAR** and **CHECK** on the canvas. The RGB lamp
+labeled **STATUS** is red while locked and green when unlocked.
 
 ## How it works
 
@@ -38,7 +37,7 @@ status lamp.
 - An **AND** tree combines the four match signals. **CHECK** writes that
   result into a 1-bit **REGISTER** latch, so the green lamp stays on after you
   release the button.
-- **CLEAR** resets the counter and writes 0 into the latch. The status lamp
+- **CLEAR** resets the counter and writes 0 into the latch. The **STATUS** lamp
   goes back to red.
 
 ## Build it yourself
