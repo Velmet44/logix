@@ -2284,41 +2284,45 @@ impl LogixApp {
                             }
                             _ => {}
                         }
-                        // Momentary button: released -> output low again.
-                        if self.circuit.components.get(&grabbed).map(|c| c.kind) == Some(Kind::Button) {
-                            if let Some(comp) = self.circuit.components.get_mut(&grabbed) {
-                                comp.state = false;
-                                comp.out = false;
-                            }
-                            self.mark_dirty();
-                        }
-                        // Momentary banks/keys: released -> clear held state.
-                        let mut momentary_touched = false;
-                        if let Some(comp) = self.circuit.components.get_mut(&grabbed) {
-                            match comp.kind {
-                                Kind::BtnBank => {
-                                    for b in comp.sbits.iter_mut() {
-                                        momentary_touched |= *b;
-                                        *b = false;
-                                    }
-                                }
-                                Kind::Keypad => {
-                                    if comp.pressed != 0 {
-                                        comp.pressed = 0;
-                                        momentary_touched = true;
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                        if momentary_touched {
-                            self.mark_dirty();
-                        }
                     }
                 } else {
                     // An actual drag-move: the document changed.
                     self.mark_dirty();
                 }
+            }
+            // Momentary parts: releasing the mouse always drops the held
+            // state, whether it was a click or the end of a drag-press.
+            // (Clearing lived in the click branch only, so press-drag-release
+            // left Button/BtnBank/Keypad stuck on.)
+            let mut touched = false;
+            for id in &d.ids {
+                if let Some(comp) = self.circuit.components.get_mut(id) {
+                    match comp.kind {
+                        Kind::Button => {
+                            if comp.state || comp.out {
+                                comp.state = false;
+                                comp.out = false;
+                                touched = true;
+                            }
+                        }
+                        Kind::BtnBank => {
+                            for b in comp.sbits.iter_mut() {
+                                touched |= *b;
+                                *b = false;
+                            }
+                        }
+                        Kind::Keypad => {
+                            if comp.pressed != 0 {
+                                comp.pressed = 0;
+                                touched = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if touched {
+                self.mark_dirty();
             }
         } else if let Some((start, _)) = self.marquee.take() {
             // Marquee finished on release (selection was updated live).
@@ -4469,12 +4473,14 @@ impl LogixApp {
                     })
                     .child(label)
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.context_menu = None;
                         if enabled {
                             action(this, cx);
-                        } else {
-                            cx.notify();
                         }
+                        // Clear after the action: shims resolve their target
+                        // (and popup anchors) from `context_menu`, which must
+                        // still be set while the action runs.
+                        this.context_menu = None;
+                        cx.notify();
                     })),
             );
         }
