@@ -30,6 +30,9 @@ compile your circuits into reusable ICs, and drive LED matrices and
 - **Demo pack** — 9 ready-made circuits (half adder, SR-latch memory,
   full adder, mux selector, matrix painter, 7-segment, oscillators,
   embedded-IC usage, clock divider chain).
+- **Sample projects** — Start page → **Try Sample Projects**. Three complete
+  Tier 1 builds (traffic light, combination lock, dice roller), each shipped
+  as an importable `.lpr` project with its own README tutorial.
 
 ## Controls
 
@@ -62,7 +65,15 @@ in releases) contains 9 circuits to LOAD, plus `demo-circuit.json`:
 · `05-led-matrix-painter` · `06-seven-segment` · `07-oscillators`
 · `08-ic-inception` · `09-clock-divider`
 
-or run one directly: `logix demos/02-sr-latch-memory.json`
+or run one demo directly: `logix demos/02-sr-latch-memory.json`
+
+It also contains Tier 1 sample **project packs** under `demos/samples/`:
+
+`smart-traffic-light` · `electronic-combination-lock` · `latch-dice-roller`
+
+Open them from **Try Sample Projects** on the Start page, or import an `.lpr`
+manually with File → Import Project. Each pack includes a `README.md` tutorial;
+the Markdown sources live in `demos/samples/readmes/`.
 
 ## Building
 
@@ -114,8 +125,10 @@ src/circuit.rs  data model, geometry, simulation engine, IC compiler, JSON
 src/theme.rs    colours
 src/ui.rs       toolbar, palette, canvas rendering, wiring, menus, dialogs
 src/project.rs  projects, .lcr/.lic/.lpr formats, IC library, file watcher
+src/samples.rs  embedded Tier 1 sample projects + sample-pack tests
+src/samples_gen.rs  test-only sample builders and .lpr pack generator
 vendor/patches/ vendored gpui (embedded-shader patch) + xattr fix
-demos/          demo circuits (bundled next to the exe by build scripts)
+demos/          demo circuits + sample .lpr packs (bundled next to the exe)
 docs/           user guide + Windows release notes
 ```
 

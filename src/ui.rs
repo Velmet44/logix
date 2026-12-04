@@ -13,6 +13,7 @@ use std::rc::Rc;
 use crate::circuit::*;
 use crate::circuit::{compile_ic, ic_size, ic_pin_pos};
 use crate::project::{self, DocKind, IcEntry, Library, Project, Session};
+use crate::samples;
 use crate::{
     CancelPending, ClearCircuit, ConvertSelection, CopySelection, CutSelection, CycleSpeed,
     CycleTurbo, DeleteSelection, DuplicateSelection, ExportLic, ExportSvg, ImportLic, LoadCircuit,
@@ -496,6 +497,8 @@ pub struct LogixApp {
     shortcuts_open: bool,
     /// Settings overlay, if open.
     settings_open: bool,
+    /// Built-in sample-project picker, if open.
+    samples_open: bool,
     /// Explicit crash-recovery prompt (autosave found at startup).
     recovery_pending: bool,
     /// When false, placements and drags use raw coordinates.
@@ -734,6 +737,7 @@ impl LogixApp {
             palette: None,
             shortcuts_open: false,
             settings_open: false,
+            samples_open: false,
             recovery_pending: false,
             snap_enabled: cfg.snap_enabled,
             autosave_enabled: cfg.autosave_enabled,
@@ -1222,6 +1226,17 @@ impl LogixApp {
                         cx.notify();
                     }
                 }
+            }
+            cx.stop_propagation();
+            return;
+        }
+
+        // Sample picker is modal: Esc closes, other keys are swallowed.
+        if self.samples_open {
+            if key.as_str() == "escape" {
+                self.samples_open = false;
+                self.status = "Sample picker closed".into();
+                cx.notify();
             }
             cx.stop_propagation();
             return;
@@ -1909,6 +1924,7 @@ impl LogixApp {
         self.open_menu = None;
         self.context_menu = None;
         self.search_focus = None;
+        self.samples_open = false;
         if self.is_home() {
             cx.notify();
             return;
@@ -2448,6 +2464,7 @@ impl LogixApp {
         };
         self.search_focus = None;
         self.context_menu = None;
+        self.samples_open = false;
         self.pending_end = c;
         let Some(p) = self.pending_from else {
             self.pending_from = Some(pref);
@@ -2837,6 +2854,7 @@ impl LogixApp {
         self.open_menu = None;
         self.search_focus = None;
         self.context_menu = None;
+        self.samples_open = false;
         self.palette = None;
         self.dragging = None;
         self.panning_from = None;
@@ -3201,7 +3219,10 @@ impl LogixApp {
                 }
             }
             ConfirmAction::CloseProject => self.do_close_project(cx),
-            ConfirmAction::OpenProject(path) => self.do_open_project(path, cx),
+            ConfirmAction::OpenProject(path) => {
+                self.do_open_project(path, cx);
+                self.schedule_fit(cx);
+            }
             ConfirmAction::DeletePaths(_) => {
                 // Handled in the destructive branch above; reaching here
                 // means it was already processed or cancelled.
@@ -3344,6 +3365,7 @@ impl LogixApp {
                 self.matrix_menu = None;
                 self.width_menu = None;
                 self.ram_editor = None;
+                self.samples_open = false;
                 self.project = Some(proj);
                 self.watcher = project::FsWatcher::watch_project(&root).ok();
                 self.refresh_library();
@@ -4215,6 +4237,52 @@ impl LogixApp {
         self.settle_now(cx);
     }
 
+    /// Import an embedded sample pack into the user's projects folder and open
+    /// it. The pack is written to a temporary `.lpr` so the normal importer
+    /// (including zip-slip checks and folder naming) does the work.
+    fn open_sample(&mut self, sample: &'static samples::Sample, cx: &mut Context<Self>) {
+        self.samples_open = false;
+        let tmp_dir = std::env::temp_dir().join(format!("logix-samples-{}", std::process::id()));
+        let tmp = tmp_dir.join(format!("{}.lpr", sample.slug));
+        let imported = (|| -> Result<PathBuf, String> {
+            std::fs::create_dir_all(&tmp_dir)
+                .map_err(|e| format!("Couldn't prepare the sample folder: {e}"))?;
+            std::fs::write(&tmp, sample.bytes)
+                .map_err(|e| format!("Couldn't write the sample pack: {e}"))?;
+            let proj = project::import_project(&tmp, &project::projects_dir())?;
+            Ok(proj.root)
+        })();
+        let _ = std::fs::remove_file(&tmp);
+        let _ = std::fs::remove_dir(&tmp_dir);
+        match imported {
+            Ok(root) => {
+                self.status = format!("Opening sample \"{}\"", sample.name).into();
+                self.open_project_guarded(root, cx);
+            }
+            Err(e) => {
+                self.status = format!("Couldn't open sample: {e}").into();
+                cx.notify();
+            }
+        }
+    }
+
+    /// Fit the first painted frame of a newly opened project. The canvas
+    /// bounds are not ready until after the open state renders, so wait one
+    /// short frame before fitting.
+    fn schedule_fit(&self, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(80))
+                .await;
+            let _ = this.update(cx, |a, cx| {
+                if !a.is_home() {
+                    a.fit_view(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
     /// Open a project, asking about unsaved work first.
     fn open_project_guarded(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         if Project::open(path.clone()).is_err() {
@@ -4224,6 +4292,7 @@ impl LogixApp {
         }
         if self.guard_dirty(|| ConfirmAction::OpenProject(path.clone()), cx) {
             self.do_open_project(path, cx);
+            self.schedule_fit(cx);
         }
     }
 
@@ -4900,6 +4969,10 @@ impl LogixApp {
                     }))
                     .child(self.tool_button("home-import", "Import .lpr…", ButtonStyle::Default, cx, |this, cx| {
                         this.pick_import_lpr(cx);
+                    }))
+                    .child(self.tool_button("home-samples", "Try Sample Projects", ButtonStyle::Primary, cx, |this, cx| {
+                        this.samples_open = true;
+                        cx.notify();
                     })),
             )
             .child(
@@ -4954,6 +5027,182 @@ impl LogixApp {
             .min_h_0()
             .child(left)
             .child(mid)
+            .into_any_element()
+    }
+
+    /// Tier-grouped picker for the built-in sample projects.
+    fn render_sample_dialog(&self, cx: &mut Context<Self>) -> AnyElement {
+        let populated = samples::Tier::ALL
+            .iter()
+            .filter(|tier| (*tier).samples().next().is_some())
+            .count();
+        let mut body = div()
+            .id("samples-body")
+            .flex()
+            .flex_col()
+            .gap_4()
+            .max_h(px(540.))
+            .overflow_y_scroll();
+        for tier in samples::Tier::ALL {
+            if tier.samples().next().is_none() {
+                continue;
+            }
+            let mut cards = div().flex().flex_wrap().gap_3();
+            for sample in tier.samples() {
+                cards = cards.child(
+                    div()
+                        .id(sample.slug)
+                        .w(px(252.))
+                        .flex()
+                        .flex_col()
+                        .gap_2()
+                        .p_3()
+                        .rounded_md()
+                        .bg(alpha(col(0xffffff), 0.025))
+                        .border_1()
+                        .border_color(col(BORDER))
+                        .cursor_pointer()
+                        .hover(|s| {
+                            s.border_color(col(ACCENT))
+                                .bg(alpha(col(ACCENT), 0.07))
+                        })
+                        .child(
+                            div()
+                                .child(sample.name)
+                                .text_size(px(13.))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(col(TEXT)),
+                        )
+                        .child(
+                            div()
+                                .child(sample.blurb)
+                                .text_size(px(11.))
+                                .text_color(alpha(col(DIM), 0.92)),
+                        )
+                        .child(
+                            div()
+                                .child(sample.parts)
+                                .text_size(px(9.))
+                                .text_color(alpha(col(DIM), 0.65)),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(
+                                    div()
+                                        .child("OPEN PROJECT →")
+                                        .text_size(px(10.))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(col(ACCENT)),
+                                )
+                                .child(
+                                    div()
+                                        .child("INCLUDES README")
+                                        .text_size(px(8.))
+                                        .text_color(alpha(col(ACCENT), 0.7)),
+                                ),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.open_sample(sample, cx))),
+                );
+            }
+            body = body.child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .child(tier.heading())
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(col(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .child(tier.hint())
+                            .text_size(px(10.))
+                            .text_color(alpha(col(DIM), 0.8)),
+                    )
+                    .child(cards),
+            );
+        }
+        if populated < samples::Tier::ALL.len() {
+            body = body.child(
+                div()
+                    .child("More tiers are on the way — start with the very simple circuits above.")
+                    .text_size(px(10.))
+                    .text_color(alpha(col(DIM), 0.65)),
+            );
+        }
+
+        div()
+            .id("samples-overlay")
+            .absolute()
+            .inset_0()
+            .bg(alpha(col(0x000000), 0.65))
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(
+                div()
+                    .id("samples-dialog")
+                    .w(px(860.))
+                    .max_h(px(680.))
+                    .flex()
+                    .flex_col()
+                    .gap_3()
+                    .p_4()
+                    .rounded_lg()
+                    .bg(col(PANEL_2))
+                    .border_1()
+                    .border_color(col(BORDER))
+                    .shadow_xl()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .child("TRY SAMPLE PROJECTS")
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::BLACK)
+                                            .text_color(col(TEXT)),
+                                    )
+                                    .child(
+                                        div()
+                                            .child("Complete circuits you can open, run and take apart. Each pack includes a README tutorial.")
+                                            .text_size(px(11.))
+                                            .text_color(alpha(col(DIM), 0.9)),
+                                    ),
+                            )
+                            .child(self.tool_button(
+                                "samples-close",
+                                "CLOSE (Esc)",
+                                ButtonStyle::Primary,
+                                cx,
+                                |this, cx| {
+                                    this.samples_open = false;
+                                    cx.notify();
+                                },
+                            )),
+                    )
+                    .child(body)
+                    .on_click(cx.listener(|_, _, _, cx| {
+                        cx.stop_propagation();
+                    })),
+            )
+            .on_click(cx.listener(|this, _, _, cx| {
+                this.samples_open = false;
+                cx.notify();
+            }))
             .into_any_element()
     }
 
@@ -8806,11 +9055,13 @@ impl Render for LogixApp {
             || self.palette.is_some()
             || self.shortcuts_open
             || self.settings_open
+            || self.samples_open
             || self.recovery_pending;
         // Pre-render overlays that need &mut self before chaining (borrow fix).
         let palette_overlay = self.palette.is_some().then(|| self.render_palette(cx));
         let shortcuts_overlay = self.shortcuts_open.then(|| self.render_shortcuts_dialog(cx));
         let settings_overlay = self.settings_open.then(|| self.render_settings_dialog(cx));
+        let samples_overlay = self.samples_open.then(|| self.render_sample_dialog(cx));
         let recovery_overlay = self.recovery_pending.then(|| self.render_recovery_dialog(cx));
         let width_overlay = self
             .width_menu
@@ -8907,6 +9158,7 @@ impl Render for LogixApp {
             .when_some(palette_overlay, |root, overlay| root.child(overlay))
             .when_some(shortcuts_overlay, |root, overlay| root.child(overlay))
             .when_some(settings_overlay, |root, overlay| root.child(overlay))
+            .when_some(samples_overlay, |root, overlay| root.child(overlay))
             .when_some(recovery_overlay, |root, overlay| root.child(overlay))
     }
 }

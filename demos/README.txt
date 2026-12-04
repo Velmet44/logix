@@ -16,3 +16,14 @@ Load any of these with LOAD (ctrl+O) in logix, or run:
                             wired up like any other chip.
 09-clock-divider.json       Master-slave D-latch toggle chain: 1 Hz -> /2 -> /4.
                             LEDs blink at 2s and 4s.
+
+SAMPLE PROJECT PACKS
+====================
+samples/smart-traffic-light.lpr
+samples/electronic-combination-lock.lpr
+samples/latch-dice-roller.lpr
+
+The app's Start page lists these under TRY SAMPLE PROJECTS, grouped by
+tier. Each .lpr is a complete project with its own README tutorial; use
+File -> Import Project (.lpr) to import one manually. The Markdown sources
+for the READMEs are in samples/readmes/.

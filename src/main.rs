@@ -3,6 +3,9 @@
 #![cfg_attr(all(target_os = "windows", not(debug_assertions)), windows_subsystem = "windows")]
 mod circuit;
 mod project;
+mod samples;
+#[cfg(test)]
+mod samples_gen;
 mod theme;
 mod ui;
 
