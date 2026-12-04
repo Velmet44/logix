@@ -1,14 +1,18 @@
 # AGENTS.md — Logix
 
 Rust + gpui (vendored) desktop logic-gate simulator. Single binary crate:
-`main.rs` (actions/keybindings) · `circuit.rs` (sim engine) · `project.rs`
-(files/projects) · `ui.rs` (~6k lines, all UI) · `theme.rs`. Tests are inline
-`#[cfg(test)]` modules; run everything with `cargo test`.
+`main.rs` (actions/keybindings) · `circuit.rs` (~2.7k lines: model, tick
+engine, SVG export) · `project.rs` (files/projects) · `ui.rs` (~8.6k lines,
+all UI) · `theme.rs`. 29 placeable `Kind`s (gates + inputs/outputs +
+datapath parts: banks, keypad, register, counter, RAM, mux/demux, adder,
+shift, split/merge, RGB). Tests are inline `#[cfg(test)]` modules; run
+everything with `cargo test --locked`.
 
 ## Verify, don't build
 
 - **Never run `cargo build`, `build.bat`, or `build.sh` yourself** — the human
-  runs release builds. Verify with `cargo test` (compiles too) or `cargo check`.
+  runs release builds. Verify with `cargo test --locked` (compiles too, and
+  matches CI) or `cargo check`.
 - Background shell jobs report back on their own — never poll for them.
 - `cargo test` compiles the debug profile quickly; a full release build takes
   ~15–20 min. Don't trigger one.
@@ -60,19 +64,48 @@ Rust + gpui (vendored) desktop logic-gate simulator. Single binary crate:
   extreme zoom levels (`find_wire_at`, `find_pin_at`, click-vs-drag).
 - `on_mouse_down(Right)` on a component swallows the event; canvas-level
   handlers (pan, context menus) only fire if components don't consume it.
-- New popups/menus must be dismissible everywhere: close them on canvas clicks,
-  pin clicks, tab switches, and `Esc` — otherwise they linger.
 - Keep the key context in mind: typing is routed manually in `root_key_down`
   when a dialog/prompt/search field is open; use `key_char` (the OS-typed
   character), never the physical `key` name, or Shift/symbols/AltGr/IME input breaks.
 - `Stateful<Div>` vs `Div`: `.id()` returns `Stateful`; `overflow_y_scroll`
-  only exists on it. Watch out for `col` shadowing the `col()` color helper.
+  only exists on it. Never name a loop variable `col` — it shadows the
+  `col()` color helper and fails with E0618 (a `for col in …` binding broke
+  a whole render arm this way).
+- New overlays/popups need four touch points or they linger or swallow
+  keys: (1) a field on `LogixApp`, (2) the `menu_open` key-context check +
+  `Esc` handling in `root_key_down`, (3) pre-rendered before the element
+  chain in `render()` (borrow fix — see the existing overlay block),
+  (4) clearing on canvas clicks, pin clicks, and tab switches.
+- Render pin values only through `out_bit(ix)` — never `out`/`outs`
+  directly, or single- vs multi-output parts will read stale state.
 
 ## Data model constraints
 
 - One gate delay per simulation tick (`tick`); `tick_instant` settles to a
   fixed point for NO LAG mode. Nested ICs tick their inner circuits;
   `MAX_IC_DEPTH` caps pathological nesting.
+- Once-per-tick logic (clocks, STEP arming, Counter edge detect) lives in
+  the `tick_step` advance block, **not** in `step_once` passes — NO LAG runs
+  64 passes per tick and would re-fire anything placed there. Everything
+  else evaluates per pass.
+- Output state is split: single-output parts drive `out`, multi-output
+  natives and ICs drive `outs` (`drives_outs()` decides; `init_state`
+  sizes `outs` only for those). Persistent vectors (`sbits`, `ram`,
+  `cframe`) survive rebuilds when their size still matches — never clear
+  them unconditionally.
+- Structural edits must `push_undo()` first; drags commit the snapshot on
+  the first real move (`DragState::undo_committed`); cell editors push on
+  first touch. Momentary presses (Button, BtnBank, Keypad) never push.
+- Bus wiring goes through `connect_bus` (pin-for-pin, one undo step) and
+  only for matching `bus_port` pairs with equal widths; anything else uses
+  `connect`. `convert_plan` rejects SwitchBank/BtnBank/Keypad/Step from IC
+  conversion — only INPUT/BUTTON become pins, LEDs become outputs.
+- Adding a `Kind` touches: enum + `name`/`inputs`/`outputs`, `num_inputs` /
+  `num_outputs`, `size` / `pin_at` (+ `bus_pin_label`, `pin_is_bus`,
+  `bus_port` for bus parts), a `step_once` arm (or per-step handling),
+  `init_state`, `CompFilter::matches`, `kind_color`, `convert_plan` rules,
+  a `render_components` body (+ context-menu entries), and sim + serde
+  tests. The compiler catches the matches; the checklist catches the rest.
 - `.lcr` / `.lic` files are versioned envelopes with stable UUIDs; always add
   `#[serde(default)]` to new serialized fields so old saves and the demo pack
   keep loading. Bare-JSON legacy circuits load via fallback — don't break it.
