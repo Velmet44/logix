@@ -253,6 +253,11 @@ pub struct Component {
     pub kind: Kind,
     pub x: f32,
     pub y: f32,
+    /// Optional user-visible name. Shown instead of the default part label
+    /// (IN/BTN/LED/RGB) and reused as the pin name when this boundary part is
+    /// compiled into an IC. Empty means "use the default".
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub label: String,
     /// Input: current value. Clock: current phase.
     #[serde(default)]
     pub state: bool,
@@ -785,10 +790,20 @@ impl Component {
         }
     }
 
+    /// User-facing name: the custom label when set, otherwise `fallback`.
+    pub fn display_label(&self, fallback: &str) -> String {
+        let custom = self.label.trim();
+        if custom.is_empty() {
+            fallback.to_string()
+        } else {
+            custom.to_string()
+        }
+    }
+
     pub fn label(&self) -> String {
         match &self.ic {
-            Some(ic) => ic.name.clone(),
-            None => self.kind.name().to_string(),
+            Some(ic) => self.display_label(&ic.name),
+            None => self.display_label(self.kind.name()),
         }
     }
 
@@ -1030,13 +1045,23 @@ pub fn compile_ic(mut inner: Circuit, name: String, description: String) -> Resu
     let mut input_labels = Vec::new();
     for (i, c) in inputs.iter().enumerate() {
         input_ids.push(c.id);
-        input_labels.push(format!("I{}", i + 1));
+        let custom = c.label.trim();
+        input_labels.push(if custom.is_empty() {
+            format!("I{}", i + 1)
+        } else {
+            custom.to_string()
+        });
     }
     let mut output_ids = Vec::new();
     let mut output_labels = Vec::new();
     for (i, c) in outputs.iter().enumerate() {
         output_ids.push(c.id);
-        output_labels.push(format!("O{}", i + 1));
+        let custom = c.label.trim();
+        output_labels.push(if custom.is_empty() {
+            format!("O{}", i + 1)
+        } else {
+            custom.to_string()
+        });
     }
 
     Ok(IcDef {
@@ -1085,6 +1110,7 @@ impl Circuit {
             kind,
             x,
             y,
+            label: String::new(),
             state: false,
             period_ms: 500,
             period_us: 500_000,
@@ -1142,6 +1168,7 @@ impl Circuit {
             kind: Kind::Ic,
             x,
             y,
+            label: String::new(),
             state: false,
             period_ms: 500,
             period_us: 500_000,
@@ -2459,6 +2486,26 @@ mod tests {
     }
 
     #[test]
+    fn component_labels_roundtrip_and_fallback() {
+        let mut c = Circuit::empty();
+        let b = c.add(Kind::Button, 0., 0.);
+        c.components.get_mut(&b).unwrap().label = "ROLL".into();
+        let json = serde_json::to_string(&c).unwrap();
+        assert!(json.contains("\"label\":\"ROLL\""));
+        let back: Circuit = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.components[&b].label, "ROLL");
+        assert_eq!(back.components[&b].label(), "ROLL");
+        // An unlabeled part keeps its kind name.
+        let a = c.add(Kind::Input, 100., 0.);
+        assert_eq!(c.components[&a].label, "");
+        assert_eq!(c.components[&a].label(), Kind::Input.name());
+        // Labels are optional in saved JSON, so old files still load.
+        let legacy = r#"{"components":{"1":{"id":1,"kind":"Button","x":0.0,"y":0.0,"state":false,"period_ms":500,"period_us":500000}},"wires":[],"next_id":2,"tick":0}"#;
+        let old: Circuit = serde_json::from_str(legacy).unwrap();
+        assert_eq!(old.components[&1].label, "");
+    }
+
+    #[test]
     fn bus_wiring_pairs_pins() {
         // Bundle wiring connects pin-for-pin in one call.
         let mut c = Circuit::empty();
@@ -2607,6 +2654,28 @@ mod ic_tests {
         for &id in def.input_ids.iter().chain(&def.output_ids) {
             assert!(def.inner.components.contains_key(&id));
         }
+    }
+
+    #[test]
+    fn compile_ic_uses_custom_pin_labels() {
+        let mut c = Circuit::empty();
+        let a = c.add(Kind::Button, 0., 0.);
+        let b = c.add(Kind::Input, 0., 100.);
+        let g = c.add(Kind::And, 200., 0.);
+        let led = c.add(Kind::Led, 400., 0.);
+        c.components.get_mut(&a).unwrap().label = "ROLL".into();
+        c.components.get_mut(&b).unwrap().label = "ENABLE".into();
+        c.components.get_mut(&led).unwrap().label = "WIN".into();
+        c.connect(out_pin(a), in_pin(g, 0)).unwrap();
+        c.connect(out_pin(b), in_pin(g, 1)).unwrap();
+        c.connect(out_pin(g), in_pin(led, 0)).unwrap();
+
+        let def = compile_ic(c, "DICE".into(), String::new()).unwrap();
+        assert_eq!(def.input_labels, vec!["ROLL", "ENABLE"]);
+        assert_eq!(def.output_labels, vec!["WIN"]);
+        // The labels also survive inside the compiled template.
+        let inner_led = def.output_ids[0];
+        assert_eq!(def.inner.components[&inner_led].label, "WIN");
     }
 
     #[test]

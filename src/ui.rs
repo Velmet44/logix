@@ -282,6 +282,7 @@ pub enum PromptAction {
     NewIcIn(PathBuf),
     NewFolderIn(PathBuf),
     RenameFile { from: PathBuf },
+    RenameComponent { id: CompId },
 }
 
 /// Command-palette state: live query + highlighted row.
@@ -4504,6 +4505,10 @@ impl LogixApp {
                 let is_matrix = kind == Some(Kind::Matrix);
                 let is_ic = kind == Some(Kind::Ic);
                 let is_ram = kind == Some(Kind::Ram);
+                let can_label = matches!(
+                    kind,
+                    Some(Kind::Input) | Some(Kind::Button) | Some(Kind::Led) | Some(Kind::Rgb)
+                );
                 let width_mode = kind.and_then(|k| match k {
                     Kind::SwitchBank | Kind::BtnBank => Some(WidthMode::Bank),
                     Kind::Keypad => Some(WidthMode::Keypad),
@@ -4516,6 +4521,7 @@ impl LogixApp {
                 });
                 vec![
                     ("Toggle Input".into(), is_input, Self::toggle_comp_ctx as CtxAction),
+                    ("Rename Label…".into(), can_label, Self::rename_label_ctx as CtxAction),
                     ("Clock Speed…".into(), is_clock, Self::clock_speed_ctx as CtxAction),
                     ("Matrix Size…".into(), is_matrix, Self::matrix_size_ctx as CtxAction),
                     ("Matrix Depth…".into(), is_matrix, Self::matrix_depth_ctx as CtxAction),
@@ -4554,6 +4560,11 @@ impl LogixApp {
             }
         }
         cx.notify();
+    }
+    fn rename_label_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let CtxTarget::Component(id) = this.context_menu_target() {
+            this.open_label_prompt(id, cx);
+        }
     }
     fn clock_speed_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
         if let CtxTarget::Component(id) = this.context_menu_target() {
@@ -4633,6 +4644,25 @@ impl LogixApp {
         let pos = self.context_menu.map(|m| m.pos).unwrap_or(point(px(400.), px(300.)));
         self.matrix_menu = Some(MatrixMenu { id, pos, typed: String::new() });
         self.status = "Set the matrix size — Enter applies".into();
+        cx.notify();
+    }
+
+    /// Open the label prompt for an input/output part.
+    fn open_label_prompt(&mut self, id: CompId, cx: &mut Context<Self>) {
+        let Some(comp) = self.circuit.components.get(&id) else {
+            return;
+        };
+        if !matches!(comp.kind, Kind::Input | Kind::Button | Kind::Led | Kind::Rgb) {
+            return;
+        }
+        let current = comp.label.clone();
+        self.prompt = Some(TextPrompt {
+            title: "Rename Label".into(),
+            label: "LABEL (BLANK = DEFAULT)".into(),
+            value: current,
+            action: PromptAction::RenameComponent { id },
+        });
+        self.status = "Name this part — Enter applies".into();
         cx.notify();
     }
 
@@ -5555,6 +5585,23 @@ impl LogixApp {
                     cx.notify();
                 }
             },
+            PromptAction::RenameComponent { id } => {
+                if self.circuit.components.contains_key(&id) {
+                    self.push_undo();
+                    if let Some(comp) = self.circuit.components.get_mut(&id) {
+                        comp.label = prompt.value.trim().to_string();
+                    }
+                    self.mark_dirty();
+                    self.status = if prompt.value.trim().is_empty() {
+                        "Label cleared — using the default name".into()
+                    } else {
+                        format!("Label set to \"{}\"", prompt.value.trim()).into()
+                    };
+                } else {
+                    self.status = "That component no longer exists".into();
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -6380,6 +6427,7 @@ impl LogixApp {
             let body = match kind {
                 Kind::Input => {
                     let on = c.state;
+                    let label = c.display_label("IN");
                     div()
                         .flex()
                         .flex_col()
@@ -6396,13 +6444,18 @@ impl LogixApp {
                         )
                         .child(
                             div()
-                                .child("IN")
+                                .w_full()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_center()
+                                .child(label)
                                 .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
                 }
                 Kind::Led => {
                     let on = c.inputs.first().copied().unwrap_or(false);
+                    let label = c.display_label("LED");
                     div()
                         .flex()
                         .flex_col()
@@ -6420,7 +6473,11 @@ impl LogixApp {
                         )
                         .child(
                             div()
-                                .child("LED")
+                                .w_full()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_center()
+                                .child(label)
                                 .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
@@ -6457,6 +6514,7 @@ impl LogixApp {
                 }
                 Kind::Button => {
                     let on = c.state;
+                    let label = c.display_label("BTN");
                     div()
                         .flex()
                         .flex_col()
@@ -6474,7 +6532,11 @@ impl LogixApp {
                         )
                         .child(
                             div()
-                                .child("BTN")
+                                .w_full()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_center()
+                                .child(label)
                                 .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
@@ -6598,6 +6660,7 @@ impl LogixApp {
                     let packed = rgb_live(&c.inputs, c.rgb_depth);
                     let (rr, gg, bb) = unpack_rgb(packed, c.rgb_depth);
                     let raw = ((rr as u32) << 16) | ((gg as u32) << 8) | (bb as u32);
+                    let label = c.display_label("RGB");
                     div()
                         .flex()
                         .flex_col()
@@ -6615,7 +6678,11 @@ impl LogixApp {
                         )
                         .child(
                             div()
-                                .child("RGB")
+                                .w_full()
+                                .overflow_hidden()
+                                .text_ellipsis()
+                                .text_center()
+                                .child(label)
                                 .text_size(px((8. * zoom).max(6.)))
                                 .text_color(alpha(col(DIM), 0.7)),
                         )
