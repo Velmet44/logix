@@ -1,12 +1,13 @@
 # AGENTS.md — Logix
 
 Rust + gpui (vendored) desktop logic-gate simulator. Single binary crate:
-`main.rs` (actions/keybindings) · `circuit.rs` (~2.7k lines: model, tick
-engine, SVG export) · `project.rs` (files/projects) · `ui.rs` (~8.6k lines,
-all UI) · `theme.rs`. 29 placeable `Kind`s (gates + inputs/outputs +
-datapath parts: banks, keypad, register, counter, RAM, mux/demux, adder,
-shift, split/merge, RGB). Tests are inline `#[cfg(test)]` modules; run
-everything with `cargo test --locked`.
+`main.rs` (actions/keybindings) · `circuit.rs` (~3.6k lines: model, tick
+engine, SVG export, document/annotation layer) · `project.rs` (files/
+projects) · `ui.rs` (~11.2k lines, all UI) · `theme.rs` · `samples.rs` /
+`samples_gen.rs` (embedded sample packs) · `os_open.rs`. 29 placeable
+`Kind`s (gates + inputs/outputs + datapath parts: banks, keypad, register,
+counter, RAM, mux/demux, adder, shift, split/merge, RGB). Tests are inline
+`#[cfg(test)]` modules; run everything with `cargo test --locked`.
 
 ## Verify, don't build
 
@@ -61,9 +62,13 @@ everything with `cargo test --locked`.
 ## gpui UI gotchas learned the hard way
 
 - Hit-test radii and click thresholds must be divided by zoom, or they break at
-  extreme zoom levels (`find_wire_at`, `find_pin_at`, click-vs-drag).
+  extreme zoom levels (`find_wire_at`, `find_pin_at`, click-vs-drag, shape
+  handles/vertices).
 - `on_mouse_down(Right)` on a component swallows the event; canvas-level
   handlers (pan, context menus) only fire if components don't consume it.
+  Same rule for draw tools: `component_mouse_down` and the pin closures
+  early-return **without** `stop_propagation` when `tool != Select`, so
+  clicks fall through to the canvas.
 - Keep the key context in mind: typing is routed manually in `root_key_down`
   when a dialog/prompt/search field is open; use `key_char` (the OS-typed
   character), never the physical `key` name, or Shift/symbols/AltGr/IME input breaks.
@@ -76,8 +81,28 @@ everything with `cargo test --locked`.
   `Esc` handling in `root_key_down`, (3) pre-rendered before the element
   chain in `render()` (borrow fix — see the existing overlay block),
   (4) clearing on canvas clicks, pin clicks, and tab switches.
+  Passive panels (style panel) are the exception: no key handling, no
+  `menu_open`, but they swallow their own `on_mouse_down`.
+- Text-entry flows go through `TextPrompt` + a `PromptAction` variant +
+  an `apply_prompt` arm — don't invent new key-routing paths.
+- Esc is an action (`CancelPending`, bound in `main.rs`); its cascade order
+  lives in `cancel_pending`: draft vertex → draft → tool → placement →
+  selection. Extending it = extending that one method.
 - Render pin values only through `out_bit(ix)` — never `out`/`outs`
   directly, or single- vs multi-output parts will read stale state.
+- gpui `PathBuilder` quirks: `fill()` vs `stroke(width)` (there is no
+  `new()`), `curve_to(to, ctrl)` is *quadratic* while
+  `cubic_bezier_to(to, ca, cb)` is cubic, and `dash_array` consumes self
+  and returns `Self` (`pb = pb.dash_array(...)`).
+- `ElementId` tuples only accept `(&'static str, usize)` (and `&'static
+  str`) — 3-tuples or `&str + &str` fail E0277. `tool_button`-style
+  helpers take `&'static str` labels: `format!()` temporaries won't pass.
+- Low-level painting can't draw text or decode images: text/image shapes
+  render as positioned divs (`render_doc_divs`); images are cached as
+  `Arc<gpui::Image>` in `doc_img_cache` keyed by shape id (cleared on tab
+  switch / circuit replacement). Selection outlines/handles paint on a
+  second `canvas()` element above the components — plain `canvas()` has no
+  hitbox, so it doesn't block mouse events.
 
 ## Data model constraints
 
@@ -94,8 +119,9 @@ everything with `cargo test --locked`.
   `cframe`) survive rebuilds when their size still matches — never clear
   them unconditionally.
 - Structural edits must `push_undo()` first; drags commit the snapshot on
-  the first real move (`DragState::undo_committed`); cell editors push on
-  first touch. Momentary presses (Button, BtnBank, Keypad) never push.
+  the first real move (the `undo_committed` flag on `DragState` and
+  `ShapeDrag`); cell editors push on first touch. Momentary presses
+  (Button, BtnBank, Keypad) never push.
 - Bus wiring goes through `connect_bus` (pin-for-pin, one undo step) and
   only for matching `bus_port` pairs with equal widths; anything else uses
   `connect`. `convert_plan` rejects SwitchBank/BtnBank/Keypad/Step from IC
@@ -112,13 +138,25 @@ everything with `cargo test --locked`.
 - `Circuit.doc` is the annotation layer (shapes + per-document `GridProps`).
   It's documentation only: `compile_ic` strips it, and nothing in the sim
   (`step_once`, `init_state`, filters) may read it. Image bytes live in
-  `Arc<ImageAsset>` so undo snapshots don't duplicate megabytes.
+  `Arc<ImageAsset>` so undo snapshots don't duplicate megabytes (this is why
+  serde needs its `rc` feature — don't drop it).
+- The grid is per document (`doc.grid`); `home_grid` on `LogixApp` is the
+  default for Home/new docs and mirrors `config.json`'s `show_grid`.
+  `grid_layers()` LOD rules are pure + tested — never paint grid classes
+  below 8 px screen spacing (dots: 14 px).
+- `resvg`/`usvg`/`tiny-skia` (SVG rasterization for the document layer) are
+  pinned to the versions already resolved through vendored gpui — bumping
+  them independently can break `--locked`.
 - IC references resolve by UUID with embedded-snapshot fallback; the
   `Builtin` `IcScope` variant is retired but must keep deserializing.
 - User-data paths must check `HOME` then fall back to `USERPROFILE`
   (Windows has no `HOME`): autosave, `~/.logix/ics`, `~/...Projects`.
 - `MAX_IC_DEPTH`-style guards and `HashSet`-based selection replace older
   single-selection code — check all `selected` uses when touching selection.
+  Selection is now **dual**: `selected` (components) + `selected_shapes`
+  (annotations, per-tab as `DocTab.shape_selection`). Copy/cut/paste/
+  duplicate/delete/select-all/marquee must update both, and clicking one
+  kind clears the other.
 
 ## Repo habits
 
