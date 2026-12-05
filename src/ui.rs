@@ -2963,11 +2963,8 @@ impl LogixApp {
             return;
         }
         match crate::os_open::open_in_default_app(&path) {
-            Ok(crate::os_open::OpenOutcome::Opened) => {
-                self.status = format!("Opened {name} in your default app").into();
-            }
-            Ok(crate::os_open::OpenOutcome::Cancelled) => {
-                self.status = "Open cancelled".into();
+            Ok(()) => {
+                self.status = format!("Opening {name} in your default app").into();
             }
             Err(e) => {
                 self.status = format!("Couldn't open {name}: {e}").into();

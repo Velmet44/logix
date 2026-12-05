@@ -10,7 +10,7 @@ serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 zip = "2"
 notify = "8"
-open = { version = "5", features = ["shellexecute-on-windows"] }
+open = "5"
 
 [patch.crates-io]
 xattr = { path = "vendor/patches/xattr-0.2.3" }
