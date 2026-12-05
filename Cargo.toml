@@ -5,12 +5,16 @@ edition = "2024"
 
 [dependencies]
 gpui = "0.2.2"
-serde = "1"
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 uuid = { version = "1", features = ["v4"] }
 zip = "2"
 notify = "8"
 open = "5"
+# SVG rasterization for the document layer (same versions gpui vendors).
+resvg = "0.45.1"
+usvg = "0.45.1"
+tiny-skia = { version = "0.11.4", features = ["png"] }
 
 [patch.crates-io]
 xattr = { path = "vendor/patches/xattr-0.2.3" }

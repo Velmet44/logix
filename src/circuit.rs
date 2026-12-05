@@ -9,6 +9,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 
 pub type CompId = u32;
 
@@ -938,6 +939,10 @@ pub struct Circuit {
     pub next_id: CompId,
     #[serde(default)]
     pub tick: u64,
+    /// Annotation layer + per-document grid. Absent in pre-document files;
+    /// deserializes to an empty layer with the default grid.
+    #[serde(default)]
+    pub doc: DocLayer,
 }
 
 /// Where a placed IC instance resolves its definition from.
@@ -1021,6 +1026,8 @@ pub fn compile_ic(mut inner: Circuit, name: String, description: String) -> Resu
     // Persist any live matrix framebuffers into the template so ICs
     // containing a Matrix keep their pattern.
     inner.sync_frame_data();
+    // Annotations and the per-document grid never become part of a chip.
+    inner.doc = DocLayer::default();
     let mut inputs: Vec<&Component> = inner
         .components
         .values()
@@ -1099,6 +1106,7 @@ impl Circuit {
             wires: Vec::new(),
             next_id: 1,
             tick: 0,
+            doc: DocLayer::default(),
         }
     }
 
@@ -1914,7 +1922,7 @@ impl Circuit {
             .filter(|w| ids.contains(&w.from.comp) && ids.contains(&w.to.comp))
             .cloned()
             .collect();
-        ClipboardPayload { components, wires }
+        ClipboardPayload { components, wires, shapes: Vec::new() }
     }
 
     /// Paste a payload with fresh ids, offset by (`dx`, `dy`). Returns the
@@ -2039,7 +2047,14 @@ pub fn circuit_to_svg(c: &Circuit) -> String {
         max_x = max_x.max(comp.x + w);
         max_y = max_y.max(comp.y + h);
     }
-    if c.components.is_empty() {
+    for s in &c.doc.shapes {
+        let (a, b, cx, d) = shape_bbox(&s.kind);
+        min_x = min_x.min(a);
+        min_y = min_y.min(b);
+        max_x = max_x.max(cx);
+        max_y = max_y.max(d);
+    }
+    if c.components.is_empty() && c.doc.shapes.is_empty() {
         min_x = 0.0;
         min_y = 0.0;
         max_x = 320.0;
@@ -2064,6 +2079,12 @@ pub fn circuit_to_svg(c: &Circuit) -> String {
         c.components.len(),
         c.wires.len()
     ));
+    // Annotation shapes under the circuit.
+    for sh in c.doc.sorted() {
+        if sh.behind {
+            s.push_str(&shape_svg(sh));
+        }
+    }
     // Wires under components.
     for w in &c.wires {
         let (Some(fc), Some(tc)) = (c.components.get(&w.from.comp), c.components.get(&w.to.comp)) else {
@@ -2169,15 +2190,690 @@ pub fn circuit_to_svg(c: &Circuit) -> String {
         }
         s.push_str("</g>\n");
     }
+    // Annotation shapes above the circuit.
+    for sh in c.doc.sorted() {
+        if !sh.behind {
+            s.push_str(&shape_svg(sh));
+        }
+    }
     s.push_str("</svg>\n");
     s
 }
 
-/// A copy/paste payload: components plus the wires internal to the selection.
+/// Standard base64 alphabet, used for embedded images in SVG export.
+pub fn base64_encode(data: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(data.len().div_ceil(3) * 4);
+    for chunk in data.chunks(3) {
+        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
+        let n = ((b[0] as u32) << 16) | ((b[1] as u32) << 8) | b[2] as u32;
+        out.push(TABLE[(n >> 18) as usize & 63] as char);
+        out.push(TABLE[(n >> 12) as usize & 63] as char);
+        out.push(if chunk.len() > 1 { TABLE[(n >> 6) as usize & 63] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[n as usize & 63] as char } else { '=' });
+    }
+    out
+}
+
+/// SVG color attribute value for a stored `0xRRGGBB` color.
+fn svg_color(c: Rgb) -> String {
+    format!("#{c:06x}")
+}
+
+/// Serialize one annotation shape as an SVG fragment.
+fn shape_svg(sh: &Shape) -> String {
+    let st = &sh.style;
+    let opacity = if (st.opacity - 1.).abs() < f32::EPSILON {
+        String::new()
+    } else {
+        format!(" fill-opacity=\"{:.2}\"", st.opacity)
+    };
+    let dash = match st.dash {
+        Dash::Dashed => " stroke-dasharray=\"6 4\"",
+        Dash::Solid => "",
+    };
+    let fill_attr = match st.fill {
+        Some(c) => format!(" fill=\"{}\"{}", svg_color(c), opacity),
+        None => " fill=\"none\"".to_string(),
+    };
+    let stroke_attr = match st.stroke {
+        Some(c) => format!(" stroke=\"{}\" stroke-width=\"{}\"{}", svg_color(c), st.stroke_w, dash),
+        None => String::new(),
+    };
+    let mut s = String::new();
+    match &sh.kind {
+        ShapeKind::Rect { x, y, w, h } => {
+            s.push_str(&format!(
+                "<rect x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\"{fill_attr}{stroke_attr}/>\n"
+            ));
+        }
+        ShapeKind::Ellipse { cx, cy, rx, ry } => {
+            s.push_str(&format!(
+                "<ellipse cx=\"{cx:.1}\" cy=\"{cy:.1}\" rx=\"{rx:.1}\" ry=\"{ry:.1}\"{fill_attr}{stroke_attr}/>\n"
+            ));
+        }
+        ShapeKind::Polygon { points } => {
+            let d = path_d(points) + " Z";
+            s.push_str(&format!("<path d=\"{d}\"{fill_attr}{stroke_attr}/>\n"));
+        }
+        ShapeKind::Freehand { points } => {
+            let d = path_d(points);
+            let color = st.stroke.unwrap_or(0xe6edf3);
+            s.push_str(&format!(
+                "<path d=\"{d}\" fill=\"none\" stroke=\"{}\" stroke-width=\"{}\" stroke-linecap=\"round\" stroke-linejoin=\"round\"{}/>\n",
+                svg_color(color),
+                st.stroke_w.max(1.),
+                dash,
+            ));
+        }
+        ShapeKind::Text { x, y, text, size } => {
+            let color = st.fill.or(st.stroke).unwrap_or(0xe6edf3);
+            s.push_str(&format!(
+                "<text x=\"{x:.1}\" y=\"{:.1}\" font-family=\"sans-serif\" font-size=\"{size:.1}\" fill=\"{}\">{}</text>\n",
+                y + size,
+                svg_color(color),
+                svg_escape(text),
+            ));
+        }
+        ShapeKind::Image { x, y, w, h, asset } => {
+            let mime = match asset.fmt.as_str() {
+                "jpg" | "jpeg" => "image/jpeg",
+                "webp" => "image/webp",
+                "gif" => "image/gif",
+                "bmp" => "image/bmp",
+                _ => "image/png",
+            };
+            s.push_str(&format!(
+                "<image x=\"{x:.1}\" y=\"{y:.1}\" width=\"{w:.1}\" height=\"{h:.1}\" href=\"data:{mime};base64,{}\"/>\n",
+                base64_encode(&asset.data),
+            ));
+        }
+    }
+    s
+}
+
+/// Path `d` attribute body for a point list (open path).
+fn path_d(points: &[(f32, f32)]) -> String {
+    points
+        .iter()
+        .enumerate()
+        .map(|(i, (x, y))| if i == 0 { format!("M {x:.1} {y:.1}") } else { format!(" L {x:.1} {y:.1}") })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+/// A copy/paste payload: components plus the wires internal to the selection,
+/// and any selected annotation shapes.
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 pub struct ClipboardPayload {
     pub components: Vec<Component>,
     pub wires: Vec<Wire>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<Shape>,
+}
+
+// ---------------------------------------------------------------------------
+// Document layer: per-document grid + annotation shapes
+//
+// Shapes are pure annotations. They never enter the simulation, IC
+// compilation, palette filters or pin wiring — `compile_ic` strips them.
+// Geometry lives in canvas coordinates (same space as components), so all
+// zoom/pan/snap math is shared with the rest of the canvas.
+// ---------------------------------------------------------------------------
+
+pub type ShapeId = u64;
+
+/// Color stored as `0xRRGGBB` (matches the theme's raw colors).
+pub type Rgb = u32;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Dash {
+    Solid,
+    Dashed,
+}
+
+impl Default for Dash {
+    fn default() -> Self {
+        Dash::Solid
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ShapeStyle {
+    /// Area color; `None` = hollow.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fill: Option<Rgb>,
+    /// Outline color; `None` = borderless (text uses this as its color).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stroke: Option<Rgb>,
+    #[serde(default = "default_stroke_w")]
+    pub stroke_w: f32,
+    #[serde(default = "default_opacity")]
+    pub opacity: f32,
+    #[serde(default)]
+    pub dash: Dash,
+}
+
+fn default_stroke_w() -> f32 {
+    2.0
+}
+fn default_opacity() -> f32 {
+    1.0
+}
+fn default_true() -> bool {
+    true
+}
+
+impl Default for ShapeStyle {
+    fn default() -> Self {
+        ShapeStyle {
+            fill: None,
+            stroke: Some(0xe6edf3),
+            stroke_w: 2.0,
+            opacity: 1.0,
+            dash: Dash::Solid,
+        }
+    }
+}
+
+/// Embedded raster image (PNG/JPEG/WebP/GIF/BMP). Shared via `Arc` so undo
+/// snapshots and copies don't duplicate megabytes of pixel data.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ImageAsset {
+    pub data: Vec<u8>,
+    /// Lowercase extension without the dot, e.g. "png".
+    pub fmt: String,
+}
+
+/// One annotation shape. All geometry is absolute in canvas coordinates.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub enum ShapeKind {
+    /// Freehand polyline (open path, stroked only).
+    Freehand { points: Vec<(f32, f32)> },
+    Rect { x: f32, y: f32, w: f32, h: f32 },
+    Ellipse { cx: f32, cy: f32, rx: f32, ry: f32 },
+    /// Closed polygon (triangle = three points).
+    Polygon { points: Vec<(f32, f32)> },
+    /// `y` is the top edge; rendered as a div in the UI layer.
+    Text { x: f32, y: f32, text: String, size: f32 },
+    Image {
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        asset: Arc<ImageAsset>,
+    },
+}
+
+/// Approximate rendered size of a text shape (the UI draws proportional
+/// glyphs; this only needs to be close enough for hit-testing and fits).
+pub fn text_dims(text: &str, size: f32) -> (f32, f32) {
+    let chars = text.chars().count().max(1);
+    (chars as f32 * size * 0.62, size * 1.25)
+}
+
+/// Axis-aligned bounding box of a shape: (x0, y0, x1, y1).
+pub fn shape_bbox(kind: &ShapeKind) -> (f32, f32, f32, f32) {
+    const MIN: f32 = 2.;
+    match kind {
+        ShapeKind::Freehand { points } | ShapeKind::Polygon { points } => {
+            let mut bb = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+            for &(x, y) in points {
+                bb.0 = bb.0.min(x);
+                bb.1 = bb.1.min(y);
+                bb.2 = bb.2.max(x);
+                bb.3 = bb.3.max(y);
+            }
+            bb
+        }
+        ShapeKind::Rect { x, y, w, h } => (*x, *y, x + w.max(MIN), y + h.max(MIN)),
+        ShapeKind::Ellipse { cx, cy, rx, ry } => (
+            cx - rx.max(MIN),
+            cy - ry.max(MIN),
+            cx + rx.max(MIN),
+            cy + ry.max(MIN),
+        ),
+        ShapeKind::Text { x, y, text, size } => {
+            let (w, h) = text_dims(text, *size);
+            (*x, *y, x + w.max(MIN), y + h.max(MIN))
+        }
+        ShapeKind::Image { x, y, w, h, .. } => (*x, *y, x + w.max(MIN), y + h.max(MIN)),
+    }
+}
+
+/// Distance from a point to a line segment.
+pub fn point_seg_dist(px: f32, py: f32, ax: f32, ay: f32, bx: f32, by: f32) -> f32 {
+    let dx = bx - ax;
+    let dy = by - ay;
+    let len2 = dx * dx + dy * dy;
+    if len2 <= f32::EPSILON {
+        return ((px - ax).powi(2) + (py - ay).powi(2)).sqrt();
+    }
+    let t = (((px - ax) * dx + (py - ay) * dy) / len2).clamp(0., 1.);
+    let cx = ax + t * dx;
+    let cy = ay + t * dy;
+    ((px - cx).powi(2) + (py - cy).powi(2)).sqrt()
+}
+
+/// Even-odd point-in-polygon test.
+pub fn point_in_poly(x: f32, y: f32, pts: &[(f32, f32)]) -> bool {
+    if pts.len() < 3 {
+        return false;
+    }
+    let mut inside = false;
+    let mut j = pts.len() - 1;
+    for i in 0..pts.len() {
+        let (xi, yi) = pts[i];
+        let (xj, yj) = pts[j];
+        if (yi > y) != (yj > y) {
+            let t = (y - yi) / (yj - yi);
+            if x < xi + t * (xj - xi) {
+                inside = !inside;
+            }
+        }
+        j = i;
+    }
+    inside
+}
+
+/// Does a shape contain a point? `tol` is a canvas-space edge tolerance.
+pub fn shape_hit(kind: &ShapeKind, x: f32, y: f32, tol: f32) -> bool {
+    match kind {
+        ShapeKind::Freehand { points } => {
+            let mut best = f32::MAX;
+            for w in points.windows(2) {
+                best = best.min(point_seg_dist(x, y, w[0].0, w[0].1, w[1].0, w[1].1));
+            }
+            if points.len() == 1 {
+                let (px, py) = points[0];
+                best = ((x - px).powi(2) + (y - py).powi(2)).sqrt();
+            }
+            best <= tol.max(6.)
+        }
+        ShapeKind::Rect { x: rx, y: ry, w, h } => {
+            x >= *rx - tol && x <= rx + w + tol && y >= *ry - tol && y <= ry + h + tol
+        }
+        ShapeKind::Ellipse { cx, cy, rx, ry } => {
+            let nx = (x - cx) / rx.max(1.);
+            let ny = (y - cy) / ry.max(1.);
+            nx * nx + ny * ny <= 1.
+        }
+        ShapeKind::Polygon { points } => {
+            point_in_poly(x, y, points)
+                || points.windows(2).any(|w| {
+                    point_seg_dist(x, y, w[0].0, w[0].1, w[1].0, w[1].1) <= tol.max(6.)
+                })
+                || (points.len() > 1
+                    && point_seg_dist(
+                        x,
+                        y,
+                        points[0].0,
+                        points[0].1,
+                        points[points.len() - 1].0,
+                        points[points.len() - 1].1,
+                    ) <= tol.max(6.))
+        }
+        ShapeKind::Text { .. } | ShapeKind::Image { .. } => {
+            let (x0, y0, x1, y1) = shape_bbox(kind);
+            x >= x0 && x <= x1 && y >= y0 && y <= y1
+        }
+    }
+}
+
+/// Per-document grid properties (EasyEDA-style canvas properties).
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
+pub struct GridProps {
+    #[serde(default = "default_true")]
+    pub show: bool,
+    #[serde(default)]
+    pub style: GridStyle,
+    /// Distance between minor lines in canvas units.
+    #[serde(default = "default_grid_pitch")]
+    pub pitch: f32,
+    /// A major line every `subdivisions` cells.
+    #[serde(default = "default_grid_subdiv")]
+    pub subdivisions: u32,
+    /// Draw the red origin crosshair at (0, 0).
+    #[serde(default = "default_true")]
+    pub axes: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GridStyle {
+    Lines,
+    Dots,
+    Mixed,
+}
+
+impl Default for GridStyle {
+    fn default() -> Self {
+        GridStyle::Mixed
+    }
+}
+
+fn default_grid_pitch() -> f32 {
+    40.
+}
+fn default_grid_subdiv() -> u32 {
+    5
+}
+
+impl Default for GridProps {
+    fn default() -> Self {
+        GridProps {
+            show: true,
+            style: GridStyle::Mixed,
+            pitch: 40.,
+            subdivisions: 5,
+            axes: true,
+        }
+    }
+}
+
+impl GridProps {
+    /// Pitch of a major line.
+    pub fn major_pitch(&self) -> f32 {
+        self.pitch * self.subdivisions.max(1) as f32
+    }
+}
+
+/// Every annotation on a document plus its grid.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DocLayer {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shapes: Vec<Shape>,
+    #[serde(default, skip_serializing_if = "DocLayer::is_zero_id")]
+    next_shape_id: ShapeId,
+    #[serde(default)]
+    pub grid: GridProps,
+    /// Hide all annotations without deleting them.
+    #[serde(default = "default_true")]
+    pub visible: bool,
+}
+
+impl Default for DocLayer {
+    fn default() -> Self {
+        DocLayer {
+            shapes: Vec::new(),
+            next_shape_id: 0,
+            grid: GridProps::default(),
+            visible: true,
+        }
+    }
+}
+
+impl DocLayer {
+    fn is_zero_id(id: &ShapeId) -> bool {
+        *id == 0
+    }
+
+    pub fn alloc_shape_id(&mut self) -> ShapeId {
+        self.next_shape_id += 1;
+        self.next_shape_id
+    }
+
+    pub fn shape(&self, id: ShapeId) -> Option<&Shape> {
+        self.shapes.iter().find(|s| s.id == id)
+    }
+
+    pub fn shape_mut(&mut self, id: ShapeId) -> Option<&mut Shape> {
+        self.shapes.iter_mut().find(|s| s.id == id)
+    }
+
+    /// Add a shape at the top of the z-order. Returns its id.
+    pub fn add(&mut self, kind: ShapeKind, style: ShapeStyle, behind: bool) -> ShapeId {
+        let id = self.alloc_shape_id();
+        let z = self.top_z() + 1;
+        self.shapes.push(Shape { id, kind, style, z, behind, locked: false });
+        id
+    }
+
+    pub fn remove(&mut self, id: ShapeId) -> Option<Shape> {
+        let ix = self.shapes.iter().position(|s| s.id == id)?;
+        Some(self.shapes.remove(ix))
+    }
+
+    pub fn top_z(&self) -> u32 {
+        self.shapes.iter().map(|s| s.z).max().unwrap_or(0)
+    }
+
+    pub fn bottom_z(&self) -> u32 {
+        self.shapes.iter().map(|s| s.z).min().unwrap_or(0)
+    }
+
+    /// Shapes sorted by z (paint order: lowest first).
+    pub fn sorted(&self) -> Vec<&Shape> {
+        let mut out: Vec<&Shape> = self.shapes.iter().collect();
+        out.sort_by_key(|s| (s.z, s.id));
+        out
+    }
+
+    pub fn bring_to_front(&mut self, ids: &[ShapeId]) {
+        let base = self.top_z();
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(s) = self.shape_mut(*id) {
+                s.z = base + 1 + i as u32;
+            }
+        }
+    }
+
+    pub fn send_to_back(&mut self, ids: &[ShapeId]) {
+        let base = self.bottom_z();
+        for (i, id) in ids.iter().enumerate() {
+            if let Some(s) = self.shape_mut(*id) {
+                s.z = base - 1 - i as u32;
+            }
+        }
+    }
+
+    /// Topmost shape under a point (highest z wins).
+    pub fn shape_at(&self, x: f32, y: f32, tol: f32) -> Option<ShapeId> {
+        let mut best: Option<(u32, ShapeId)> = None;
+        for s in &self.shapes {
+            if s.locked || !shape_hit(&s.kind, x, y, tol) {
+                continue;
+            }
+            let better = best.map_or(true, |(bz, _)| (s.z, s.id) >= (bz, s.id));
+            if better {
+                best = Some((s.z, s.id));
+            }
+        }
+        best.map(|(_, id)| id)
+    }
+
+    /// Shapes whose bounding boxes intersect a rect.
+    pub fn shapes_in_rect(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> Vec<ShapeId> {
+        self.shapes
+            .iter()
+            .filter(|s| {
+                let (a, b, c, d) = shape_bbox(&s.kind);
+                a <= x1 && c >= x0 && b <= y1 && d >= y0
+            })
+            .map(|s| s.id)
+            .collect()
+    }
+
+    pub fn translate(&mut self, id: ShapeId, dx: f32, dy: f32) {
+        if let Some(s) = self.shape_mut(id) {
+            match &mut s.kind {
+                ShapeKind::Freehand { points } | ShapeKind::Polygon { points } => {
+                    for p in points.iter_mut() {
+                        p.0 += dx;
+                        p.1 += dy;
+                    }
+                }
+                ShapeKind::Rect { x, y, .. }
+                | ShapeKind::Text { x, y, .. }
+                | ShapeKind::Image { x, y, .. } => {
+                    *x += dx;
+                    *y += dy;
+                }
+                ShapeKind::Ellipse { cx, cy, .. } => {
+                    *cx += dx;
+                    *cy += dy;
+                }
+            }
+        }
+    }
+
+    /// Rotate a shape 90° clockwise around its bounding-box centre.
+    pub fn rotate_90(&mut self, id: ShapeId) {
+        let Some(s) = self.shape_mut(id) else { return };
+        let (bx0, by0, bx1, by1) = shape_bbox(&s.kind);
+        let cx = (bx0 + bx1) / 2.;
+        let cy = (by0 + by1) / 2.;
+        // (dx, dy) -> (-(dy), dx) relative to the centre.
+        let rot = |x: f32, y: f32| (cx - (y - cy), cy + (x - cx));
+        match &mut s.kind {
+            ShapeKind::Freehand { points } | ShapeKind::Polygon { points } => {
+                for p in points.iter_mut() {
+                    *p = rot(p.0, p.1);
+                }
+            }
+            ShapeKind::Rect { x, y, w, h } => {
+                let (nx, ny) = rot(*x + *w, *y + *h);
+                let (tx, ty) = rot(*x, *y);
+                // Rotated AABB: whichever corner ends up min/max.
+                *x = nx.min(tx);
+                *y = ny.min(ty);
+                std::mem::swap(w, h);
+                if *w < 0. {
+                    *w = -*w;
+                }
+                if *h < 0. {
+                    *h = -*h;
+                }
+            }
+            ShapeKind::Ellipse { cx: ecx, cy: ecy, rx, ry } => {
+                let (nx, ny) = rot(*ecx, *ecy);
+                *ecx = nx;
+                *ecy = ny;
+                std::mem::swap(rx, ry);
+            }
+            ShapeKind::Image { x, y, w, h, .. } => {
+                let (nx, ny) = rot(*x + *w, *y + *h);
+                let (tx, ty) = rot(*x, *y);
+                *x = nx.min(tx);
+                *y = ny.min(ty);
+                std::mem::swap(w, h);
+                if *w < 0. {
+                    *w = -*w;
+                }
+                if *h < 0. {
+                    *h = -*h;
+                }
+            }
+            ShapeKind::Text { .. } => {}
+        }
+    }
+
+    /// Mirror horizontally around the bounding-box centre.
+    pub fn flip_h(&mut self, id: ShapeId) {
+        let Some(s) = self.shape_mut(id) else { return };
+        let (bx0, _, bx1, _) = shape_bbox(&s.kind);
+        let cx = (bx0 + bx1) / 2.;
+        let mir = |x: f32| 2. * cx - x;
+        match &mut s.kind {
+            ShapeKind::Freehand { points } | ShapeKind::Polygon { points } => {
+                for p in points.iter_mut() {
+                    p.0 = mir(p.0);
+                }
+            }
+            ShapeKind::Rect { x, w, .. } | ShapeKind::Image { x, w, .. } => {
+                *x = mir(*x + *w);
+            }
+            ShapeKind::Ellipse { cx: ecx, .. } => {
+                *ecx = mir(*ecx);
+            }
+            ShapeKind::Text { x, .. } => {
+                *x = mir(*x);
+            }
+        }
+    }
+
+    /// Mirror vertically around the bounding-box centre.
+    pub fn flip_v(&mut self, id: ShapeId) {
+        let Some(s) = self.shape_mut(id) else { return };
+        let (_, by0, _, by1) = shape_bbox(&s.kind);
+        let cy = (by0 + by1) / 2.;
+        let mir = |y: f32| 2. * cy - y;
+        match &mut s.kind {
+            ShapeKind::Freehand { points } | ShapeKind::Polygon { points } => {
+                for p in points.iter_mut() {
+                    p.1 = mir(p.1);
+                }
+            }
+            ShapeKind::Rect { y, h, .. } | ShapeKind::Image { y, h, .. } => {
+                *y = mir(*y + *h);
+            }
+            ShapeKind::Ellipse { cy: ecy, .. } => {
+                *ecy = mir(*ecy);
+            }
+            ShapeKind::Text { y, .. } => {
+                *y = mir(*y);
+            }
+        }
+    }
+
+    /// Copy the given shapes with fresh ids (for the clipboard).
+    pub fn copy_shapes(&self, ids: &std::collections::HashSet<ShapeId>) -> Vec<Shape> {
+        self.shapes
+            .iter()
+            .filter(|s| ids.contains(&s.id))
+            .cloned()
+            .collect()
+    }
+
+    /// Paste shapes with fresh ids, offset by (`dx`, `dy`), placed on top.
+    /// Returns the new ids.
+    pub fn paste_shapes(&mut self, shapes: &[Shape], dx: f32, dy: f32) -> Vec<ShapeId> {
+        let mut top = self.top_z();
+        let mut new_ids = Vec::with_capacity(shapes.len());
+        for s in shapes {
+            let mut cloned = s.clone();
+            cloned.id = self.alloc_shape_id();
+            top += 1;
+            cloned.z = top;
+            match &mut cloned.kind {
+                ShapeKind::Freehand { points } | ShapeKind::Polygon { points } => {
+                    for p in points.iter_mut() {
+                        p.0 += dx;
+                        p.1 += dy;
+                    }
+                }
+                ShapeKind::Rect { x, y, .. }
+                | ShapeKind::Text { x, y, .. }
+                | ShapeKind::Image { x, y, .. } => {
+                    *x += dx;
+                    *y += dy;
+                }
+                ShapeKind::Ellipse { cx, cy, .. } => {
+                    *cx += dx;
+                    *cy += dy;
+                }
+            }
+            new_ids.push(cloned.id);
+            self.shapes.push(cloned);
+        }
+        new_ids
+    }
+}
+
+/// One annotation shape.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Shape {
+    pub id: ShapeId,
+    pub kind: ShapeKind,
+    #[serde(default)]
+    pub style: ShapeStyle,
+    /// Paint order (higher = on top).
+    #[serde(default)]
+    pub z: u32,
+    /// `true` renders beneath the circuit components.
+    #[serde(default = "default_true")]
+    pub behind: bool,
+    #[serde(default)]
+    pub locked: bool,
 }
 
 #[cfg(test)]
@@ -2882,5 +3578,208 @@ mod instant_tests {
         c.connect(out_pin(n), in_pin(n, 0)).unwrap();
         c.tick_instant(16); // must terminate, not hang
         assert!(c.pin_value(out_pin(n)).is_some());
+    }
+
+    // ------------------------------------------------------------------
+    // Document layer (shapes + grid)
+    // ------------------------------------------------------------------
+
+    fn sample_doc() -> Circuit {
+        let mut c = Circuit::empty();
+        c.doc.add(
+            ShapeKind::Rect { x: 10., y: 20., w: 120., h: 60. },
+            ShapeStyle { fill: Some(0x1e3a5f), stroke: Some(0x22d3ee), ..ShapeStyle::default() },
+            true,
+        );
+        c.doc.add(
+            ShapeKind::Text { x: 40., y: 30., text: "Title".into(), size: 20. },
+            ShapeStyle::default(),
+            false,
+        );
+        c.doc.add(
+            ShapeKind::Image {
+                x: 200.,
+                y: 200.,
+                w: 64.,
+                h: 32.,
+                asset: Arc::new(ImageAsset { data: vec![1, 2, 3], fmt: "png".into() }),
+            },
+            ShapeStyle::default(),
+            true,
+        );
+        c.doc.grid.style = GridStyle::Dots;
+        c.doc.grid.pitch = 20.;
+        c
+    }
+
+    #[test]
+    fn doc_roundtrip_serde() {
+        let c = sample_doc();
+        let json = serde_json::to_string(&c).unwrap();
+        let back: Circuit = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.doc.shapes.len(), 3);
+        assert_eq!(back.doc.grid.style, GridStyle::Dots);
+        assert!((back.doc.grid.pitch - 20.).abs() < f32::EPSILON);
+        // Image asset survives the round trip (Arc shared payload).
+        match &back.doc.shapes[2].kind {
+            ShapeKind::Image { asset, .. } => assert_eq!(asset.data, vec![1, 2, 3]),
+            other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn old_file_without_doc_loads() {
+        // A pre-document save: no "doc" key at all.
+        let legacy = r#"{"components":{},"wires":[],"next_id":1}"#;
+        let c: Circuit = serde_json::from_str(legacy).unwrap();
+        assert!(c.doc.shapes.is_empty());
+        assert!(c.doc.grid.show);
+        assert!(c.doc.visible);
+        // A pre-shapes save that does carry a clipboard payload without shapes.
+        let legacy_clip = r#"{"components":[],"wires":[]}"#;
+        let clip: ClipboardPayload = serde_json::from_str(legacy_clip).unwrap();
+        assert!(clip.shapes.is_empty());
+    }
+
+    #[test]
+    fn compile_ic_strips_doc() {
+        let mut c = Circuit::empty();
+        let a = c.add(Kind::Input, 0., 0.);
+        let led = c.add(Kind::Led, 200., 0.);
+        c.connect(out_pin(a), in_pin(led, 0)).unwrap();
+        c.doc.add(
+            ShapeKind::Rect { x: 0., y: 0., w: 50., h: 50. },
+            ShapeStyle::default(),
+            true,
+        );
+        let def = compile_ic(c, "chip".into(), String::new()).unwrap();
+        assert!(def.inner.doc.shapes.is_empty());
+        assert_eq!(def.inner.components.len(), 2);
+    }
+
+    #[test]
+    fn copy_paste_shapes_remaps_and_offsets() {
+        let mut c = sample_doc();
+        let ids: std::collections::HashSet<ShapeId> = c.doc.shapes.iter().map(|s| s.id).collect();
+        let shapes = c.doc.copy_shapes(&ids);
+        assert_eq!(shapes.len(), 3);
+        let top = c.doc.top_z();
+        let new_ids = c.doc.paste_shapes(&shapes, 100., 100.);
+        assert_eq!(new_ids.len(), 3);
+        // Fresh ids, all above the old top z.
+        for (old, new) in c.doc.shapes.iter().take(3).zip(new_ids.iter()) {
+            assert_ne!(old.id, *new);
+            assert!(c.doc.shape(*new).unwrap().z > top);
+            let (x0, _, x1, _) = shape_bbox(&c.doc.shape(*new).unwrap().kind);
+            let (ox0, _, ox1, _) = shape_bbox(&old.kind);
+            assert!(((x0 - ox0) - 100.).abs() < 0.01);
+            assert!(((x1 - ox1) - 100.).abs() < 0.01);
+        }
+    }
+
+    #[test]
+    fn shape_hit_tests() {
+        let rect = ShapeKind::Rect { x: 0., y: 0., w: 100., h: 50. };
+        assert!(shape_hit(&rect, 50., 25., 4.));
+        assert!(!shape_hit(&rect, 150., 25., 4.));
+        let ell = ShapeKind::Ellipse { cx: 50., cy: 25., rx: 50., ry: 25. };
+        assert!(shape_hit(&ell, 50., 25., 4.)); // centre
+        assert!(shape_hit(&ell, 50., 47., 4.)); // inside near edge
+        assert!(!shape_hit(&ell, 50., 70., 4.)); // below
+        let tri = ShapeKind::Polygon {
+            points: vec![(0., 0.), (100., 0.), (50., 60.)],
+        };
+        assert!(shape_hit(&tri, 50., 20., 4.)); // inside
+        assert!(shape_hit(&tri, 0., 0., 6.)); // on an edge (tolerance)
+        assert!(!shape_hit(&tri, 90., 50., 4.)); // outside
+        let hand = ShapeKind::Freehand { points: vec![(0., 0.), (100., 0.)] };
+        assert!(shape_hit(&hand, 50., 4., 6.)); // near the stroke
+        assert!(!shape_hit(&hand, 50., 20., 6.)); // far from it
+    }
+
+    #[test]
+    fn shape_at_picks_topmost() {
+        let mut d = DocLayer::default();
+        let a = d.add(ShapeKind::Rect { x: 0., y: 0., w: 100., h: 100. }, ShapeStyle::default(), true);
+        let b = d.add(ShapeKind::Ellipse { cx: 50., cy: 50., rx: 40., ry: 40. }, ShapeStyle::default(), true);
+        assert_eq!(d.shape_at(50., 50., 4.), Some(b)); // later = higher z
+        d.send_to_back(&[b]);
+        assert_eq!(d.shape_at(50., 50., 4.), Some(a));
+        // Locked shapes are not clickable.
+        d.shape_mut(b).unwrap().locked = true;
+        assert_eq!(d.shape_at(50., 50., 4.), Some(a));
+    }
+
+    #[test]
+    fn shape_transforms() {
+        let mut d = DocLayer::default();
+        let r = d.add(ShapeKind::Rect { x: 0., y: 0., w: 100., h: 50. }, ShapeStyle::default(), true);
+        d.rotate_90(r);
+        match &d.shape(r).unwrap().kind {
+            ShapeKind::Rect { x, y, w, h } => {
+                assert!((*w - 50.).abs() < 0.01, "dims swapped");
+                assert!((*h - 100.).abs() < 0.01);
+                assert!((*x - 25.).abs() < 0.01, "centre kept at (50, 25): {x}");
+                assert!((*y + 25.).abs() < 0.01, "centre kept at (50, 25): {y}");
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+        let p = d.add(
+            ShapeKind::Polygon { points: vec![(0., 0.), (100., 0.), (50., 60.)] },
+            ShapeStyle::default(),
+            true,
+        );
+        d.flip_h(p);
+        match &d.shape(p).unwrap().kind {
+            ShapeKind::Polygon { points } => {
+                assert!((points[0].0 - 100.).abs() < 0.01);
+                assert!((points[1].0 - 0.).abs() < 0.01);
+                assert!((points[2].0 - 50.).abs() < 0.01);
+            }
+            other => panic!("wrong kind: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn grid_props_major_pitch() {
+        let g = GridProps::default();
+        assert!((g.major_pitch() - 200.).abs() < 0.01);
+        let g2 = GridProps { subdivisions: 0, ..g };
+        assert!((g2.major_pitch() - 40.).abs() < 0.01, "subdiv 0 clamps to 1");
+    }
+
+    #[test]
+    fn base64_vectors() {
+        assert_eq!(base64_encode(b""), "");
+        assert_eq!(base64_encode(b"f"), "Zg==");
+        assert_eq!(base64_encode(b"fo"), "Zm8=");
+        assert_eq!(base64_encode(b"foo"), "Zm9v");
+        assert_eq!(base64_encode(b"foob"), "Zm9vYg==");
+        assert_eq!(base64_encode(b"fooba"), "Zm9vYmE=");
+        assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn svg_export_includes_shapes() {
+        let c = sample_doc();
+        let svg = circuit_to_svg(&c);
+        assert!(svg.contains("<rect x=\"10.0\""), "behind rect exported: {svg}");
+        assert!(svg.contains(">Title</text>"), "text exported");
+        assert!(svg.contains("data:image/png;base64,"), "image embedded");
+        // Grid is deliberately not exported.
+        assert!(!svg.contains("stroke=\"40\""));
+    }
+
+    #[test]
+    fn svg_export_shapes_only_document() {
+        let mut c = Circuit::empty();
+        c.doc.add(
+            ShapeKind::Ellipse { cx: 50., cy: 50., rx: 40., ry: 40. },
+            ShapeStyle::default(),
+            false,
+        );
+        let svg = circuit_to_svg(&c);
+        assert!(svg.contains("<ellipse"), "no-components doc still exports shapes: {svg}");
+        assert!(svg.contains("viewBox"));
     }
 }

@@ -166,6 +166,53 @@ Bus wires (touching MERGE/SPLIT or multi-bit ports) draw **thicker**.
 
 ---
 
+## Document tools (drawing on the canvas)
+
+The **DOC** rail tab adds an annotation layer on top of the circuit —
+title boxes, arrows, logos, screenshots, region highlights. Shapes are
+pure documentation: they never simulate, never wire, and are stripped
+when you compile an IC.
+
+| Tool | How |
+| --- | --- |
+| Pencil | `p` — draw freehand, release to finish |
+| Text | `x` — click, type, Enter |
+| Rectangle | `r` — drag, **or** click two opposite corners |
+| Ellipse | `o` — drag or two clicks |
+| Triangle | drag from the rail entry |
+| Polygon | `g` — click each vertex, **double-click / Enter** closes |
+| Image… | `ctrl-i` — pick PNG/JPEG/WebP/GIF/BMP (≤ 4 MB), click to place |
+| SVG… | `ctrl-g` — any SVG file, rasterized 4× so it stays sharp when zoomed |
+
+- **Esc** always returns to the Select tool (and backs a polygon out
+  vertex by vertex first). Right-click also cancels a draft.
+- **Select / move / edit**: with the Select tool, click a shape; drag to
+  move, drag the 8 handles to resize (rect / ellipse / image), drag the
+  white dots to reshape polygons and freehand paths.
+- **Shape style panel** — appears bottom-right when a shape is selected:
+  fill + stroke swatches (Ø = none), stroke width, dashed/solid, opacity,
+  z-order (front/back), flip, 90° rotation, and *over/under the circuit*.
+- **Right-click a shape** for the full menu: z-order, transforms, edit
+  text, lock, duplicate, delete.
+- **Show/hide annotations** in the DOC rail or View menu — the circuit
+  itself is never touched.
+- Shapes save inside the circuit (and autosave), copy/paste with
+  `ctrl-c`/`ctrl-v`, and export with the SVG export (`ctrl-e`).
+- Marquee selection grabs both components and shapes; `ctrl-a` selects all.
+
+### The grid
+
+The grid is a per-document property (View menu or the DOC rail):
+
+- **Style** — lines, dots, or mixed (minor dots + major lines).
+- **Pitch** — minor spacing in canvas units (default 40).
+- **Major lines** — one every N cells (default 5).
+- **Origin axes** — the red crosshair through (0, 0), EasyEDA-style.
+- Grid lines/dots drop out automatically as you zoom out so the canvas
+  never fills with noise.
+
+---
+
 ## Simulation
 
 - **RUN / PAUSE** — `space` or the toolbar button.
@@ -206,13 +253,16 @@ Bus wires (touching MERGE/SPLIT or multi-bit ports) draw **thicker**.
 | `d`           | duplicate selected           |
 | `f`           | fit circuit in view          |
 | `esc`         | cancel wiring / selection / menus |
+| `p` / `x`     | pencil / text tool           |
+| `r` / `o` / `g` | rectangle / ellipse / polygon tool |
+| `ctrl-i` / `ctrl-g` | add image / add SVG    |
 | `ctrl-z` / `ctrl-y` | undo / redo            |
 | `ctrl-k`      | command palette              |
 | `ctrl-e`      | export circuit as SVG        |
 | `ctrl-s`      | save                         |
 | `ctrl-o`      | load                         |
 | `ctrl-d`      | load the demo                |
-| `enter`       | apply open menu/dialog       |
+| `enter`       | apply open menu/dialog (closes a polygon) |
 | `tab`         | next field in a dialog       |
 
 ## Building ideas

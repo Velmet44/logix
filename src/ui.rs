@@ -1,14 +1,15 @@
 // logix — main UI: toolbar, palette, interactive canvas, wiring, simulation HUD
 use gpui::{
-    canvas, div, fill, point, prelude::*, px, size, AnyElement, Bounds, Context, Div, ElementId,
-    FocusHandle, FontWeight, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    PathBuilder, Pixels, Point, Render, ScrollDelta, ScrollWheelEvent, SharedString, Stateful,
-    Window,
+    canvas, div, fill, img, point, prelude::*, px, size, AnyElement, Bounds, Context, Div,
+    ElementId, FocusHandle, FontWeight, Image, ImageFormat, KeyDownEvent, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, PathBuilder, Pixels, Point, Render, ScrollDelta,
+    ScrollWheelEvent, SharedString, Stateful, Window,
 };
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::circuit::*;
 use crate::circuit::{compile_ic, ic_size, ic_pin_pos};
@@ -16,9 +17,10 @@ use crate::project::{self, DocKind, IcEntry, Library, Project, Session};
 use crate::samples;
 use crate::{
     CancelPending, ClearCircuit, ConvertSelection, CopySelection, CutSelection, CycleSpeed,
-    CycleTurbo, DeleteSelection, DuplicateSelection, ExportLic, ExportSvg, ImportLic, LoadCircuit,
-    LoadDemo, OpenSettings, OpenShortcuts, PasteSelection, RedoEdit, SaveCircuit, SelectAll,
-    StepOnce, TogglePalette, ToggleRun, UndoEdit,
+    CycleTurbo, DeleteSelection, DuplicateSelection, ExportLic, ExportSvg, ImportImage, ImportLic,
+    ImportSvg, LoadCircuit, LoadDemo, OpenSettings, OpenShortcuts, PasteSelection, RedoEdit,
+    SaveCircuit, SelectAll, StepOnce, TogglePalette, ToggleRun, ToolEllipse, ToolPencil, ToolPolygon,
+    ToolRect, ToolText, UndoEdit,
 };
 use crate::theme::*;
 
@@ -54,6 +56,8 @@ pub struct DocTab {
     pub ic: Option<IcDef>,
     pub ic_desc: String,
     pub selection: HashSet<CompId>,
+    /// Selected annotation shapes (parallel to `selection`).
+    pub shape_selection: HashSet<ShapeId>,
     pub pan: Point<Pixels>,
     pub zoom: f32,
 }
@@ -70,6 +74,7 @@ impl DocTab {
             ic: None,
             ic_desc: String::new(),
             selection: HashSet::new(),
+            shape_selection: HashSet::new(),
             pan: point(px(0.), px(0.)),
             zoom: 1.,
         }
@@ -86,6 +91,7 @@ impl DocTab {
             ic: None,
             ic_desc: String::new(),
             selection: HashSet::new(),
+            shape_selection: HashSet::new(),
             pan: point(px(0.), px(0.)),
             zoom: 1.,
         }
@@ -150,6 +156,7 @@ pub enum RailTab {
     Explorer,
     Components,
     Ics,
+    Doc,
 }
 
 /// Component palette filters.
@@ -283,6 +290,10 @@ pub enum PromptAction {
     NewFolderIn(PathBuf),
     RenameFile { from: PathBuf },
     RenameComponent { id: CompId },
+    /// Add a new text annotation at a canvas position.
+    ShapeText { at: (f32, f32) },
+    /// Replace the text content of an existing text shape.
+    ShapeTextReplace { id: ShapeId },
 }
 
 /// Command-palette state: live query + highlighted row.
@@ -395,6 +406,20 @@ pub(crate) enum MenuAction {
     Zoom11,
     Fit,
     ToggleGrid,
+    GridStyleNext,
+    GridPitchNext,
+    GridSubdivNext,
+    ToggleAxes,
+    ToggleAnnotations,
+    ToolSelect,
+    ToolPencil,
+    ToolText,
+    ToolRect,
+    ToolEllipse,
+    ToolTriangle,
+    ToolPolygon,
+    ImportImage,
+    ImportSvg,
     StepOnce,
     ToggleRun,
     CycleSpeed,
@@ -448,12 +473,30 @@ pub struct LogixApp {
     confirm: Option<ConfirmState>,
     /// Text prompt (new project / document names), if any.
     prompt: Option<TextPrompt>,
-    /// Show the background grid.
-    show_grid: bool,
+    /// Default grid for new/empty documents (mirrors config.json).
+    home_grid: GridProps,
     focus_handle: FocusHandle,
     /// Bounds of the canvas element in window coordinates (captured during prepaint).
     canvas_bounds: Rc<RefCell<Option<Bounds<Pixels>>>>,
     selected: HashSet<CompId>,
+    /// Selected annotation shapes (parallel to `selected`).
+    selected_shapes: HashSet<ShapeId>,
+    /// Active canvas tool.
+    tool: Tool,
+    /// Shape being drawn right now, if any.
+    shape_draft: Option<ShapeDraft>,
+    /// Shape-set drag in progress.
+    shape_drag: Option<ShapeDrag>,
+    /// Handle-resize in progress.
+    handle_drag: Option<HandleDrag>,
+    /// Vertex edit in progress.
+    vertex_drag: Option<VertexDrag>,
+    /// Imported image waiting to be placed (asset, natural w, natural h).
+    place_asset: Option<(Arc<ImageAsset>, f32, f32)>,
+    /// Last known cursor position while an image is being placed.
+    place_pos: Option<(f32, f32)>,
+    /// Decoded gpui image per shape id (avoids re-copying bytes per frame).
+    doc_img_cache: std::collections::HashMap<ShapeId, Arc<Image>>,
     /// Marquee selection in progress (canvas coords), if any.
     marquee: Option<(Point<Pixels>, Point<Pixels>)>,
     /// Copy/paste buffer (works across tabs and files).
@@ -614,6 +657,225 @@ struct DragState {
     undo_committed: bool,
 }
 
+// ---------------------------------------------------------------------------
+// Document layer tools (annotation shapes)
+// ---------------------------------------------------------------------------
+
+/// Active canvas tool. `Select` is the normal interaction mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Tool {
+    Select,
+    Pencil,
+    Text,
+    Rect,
+    Ellipse,
+    Triangle,
+    Polygon,
+}
+
+impl Tool {
+    fn hint(self) -> &'static str {
+        match self {
+            Tool::Select => "click INPUT to toggle · drag pin → pin to wire · drag gates to move · left-drag selects · right-drag pans · right-click = menu · C converts selection · space = run/pause · del = remove",
+            Tool::Pencil => "PENCIL: draw freehand — release to finish · Esc = select tool",
+            Tool::Text => "TEXT: click to place, type the label · Esc = select tool",
+            Tool::Rect => "RECTANGLE: drag from corner to corner · Esc = select tool",
+            Tool::Ellipse => "ELLIPSE: drag from corner to corner · Esc = select tool",
+            Tool::Triangle => "TRIANGLE: drag to size (apex centred on top) · Esc = select tool",
+            Tool::Polygon => "POLYGON: click each vertex · double-click or Enter closes · Esc = select tool",
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Tool::Select => "SELECT",
+            Tool::Pencil => "PENCIL",
+            Tool::Text => "TEXT",
+            Tool::Rect => "RECT",
+            Tool::Ellipse => "ELLIPSE",
+            Tool::Triangle => "TRIANGLE",
+            Tool::Polygon => "POLYGON",
+        }
+    }
+}
+
+/// What a shape draft is drawing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DraftKind {
+    Rect,
+    Triangle,
+    Ellipse,
+    Polygon,
+    Pencil,
+}
+
+/// In-progress shape being drawn on the canvas.
+#[derive(Clone, Debug)]
+struct ShapeDraft {
+    kind: DraftKind,
+    /// First anchor (canvas coords).
+    start: (f32, f32),
+    /// Live pointer position (canvas coords).
+    cur: (f32, f32),
+    /// Accumulated vertices (polygon / pencil).
+    pts: Vec<(f32, f32)>,
+    /// True once the pointer moved with the button held (drag mode).
+    dragged: bool,
+}
+
+impl ShapeDraft {
+    fn new(kind: DraftKind, c: (f32, f32)) -> Self {
+        ShapeDraft { kind, start: c, cur: c, pts: vec![c], dragged: false }
+    }
+
+    /// Build the finished geometry, or None when the input is degenerate.
+    fn finish(&self, snap: bool) -> Option<ShapeKind> {
+        let s = |v: f32| if snap { (v / GRID).round() * GRID } else { v };
+        match self.kind {
+            DraftKind::Rect => {
+                let (x0, y0) = self.start;
+                let (x1, y1) = self.cur;
+                let (x0, x1) = (s(x0.min(x1)), s(x1.max(x0)));
+                let (y0, y1) = (s(y0.min(y1)), s(y1.max(y0)));
+                (x1 - x0 >= 4. && y1 - y0 >= 4.)
+                    .then(|| ShapeKind::Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 })
+            }
+            DraftKind::Triangle => {
+                let (x0, y0) = self.start;
+                let (x1, y1) = self.cur;
+                let (lx, rx) = (s(x0.min(x1)), s(x1.max(x0)));
+                let (ty, by) = (s(y0.min(y1)), s(y1.max(y0)));
+                (rx - lx >= 8. && by - ty >= 8.).then_some(ShapeKind::Polygon {
+                    points: vec![
+                        ((lx + rx) / 2., ty),
+                        (rx, by),
+                        (lx, by),
+                    ],
+                })
+            }
+            DraftKind::Ellipse => {
+                let (x0, y0) = self.start;
+                let (x1, y1) = self.cur;
+                let cx = s((x0 + x1) / 2.);
+                let cy = s((y0 + y1) / 2.);
+                let rx = (x1 - x0).abs() / 2.;
+                let ry = (y1 - y0).abs() / 2.;
+                (rx >= 4. && ry >= 4.).then(|| ShapeKind::Ellipse { cx, cy, rx, ry })
+            }
+            DraftKind::Polygon => {
+                if self.pts.len() >= 3 {
+                    Some(ShapeKind::Polygon {
+                        points: self.pts.iter().map(|&(x, y)| (s(x), s(y))).collect(),
+                    })
+                } else {
+                    None
+                }
+            }
+            DraftKind::Pencil => {
+                if self.pts.len() >= 2 {
+                    Some(ShapeKind::Freehand {
+                        points: simplify_polyline(&self.pts, 1.5),
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    /// The shape as it looks right now (for the live preview).
+    fn preview(&self) -> Option<ShapeKind> {
+        match self.kind {
+            // The rubber band to the cursor is the last polygon edge.
+            DraftKind::Polygon => {
+                if self.pts.is_empty() {
+                    return None;
+                }
+                let mut pts = self.pts.clone();
+                pts.push(self.cur);
+                Some(ShapeKind::Polygon { points: pts })
+            }
+            _ => self.finish(false),
+        }
+    }
+}
+
+/// Which color a style-panel swatch row edits.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ColorTarget {
+    Fill,
+    Stroke,
+}
+
+/// Moving a set of shapes by drag.
+#[derive(Clone)]
+struct ShapeDrag {
+    /// Pointer position at press (canvas coords).
+    down: (f32, f32),
+    /// Geometry of every dragged shape at press time.
+    origins: Vec<Shape>,
+    /// True once the pre-drag snapshot has been pushed (first real move).
+    undo_committed: bool,
+}
+
+/// Resizing a rect / ellipse / image by its handles.
+#[derive(Clone)]
+struct HandleDrag {
+    id: ShapeId,
+    handle: usize, // 0..8: NW N NE E SE S SW W
+    orig: ShapeKind,
+}
+
+/// Dragging one vertex of a polygon / freehand path.
+#[derive(Clone, Copy)]
+struct VertexDrag {
+    id: ShapeId,
+    ix: usize,
+}
+
+/// Douglas–Peucker polyline simplification (document-tool finishing).
+fn simplify_polyline(points: &[(f32, f32)], eps: f32) -> Vec<(f32, f32)> {
+    if points.len() <= 2 {
+        return points.to_vec();
+    }
+    let (a, b) = (points[0], points[points.len() - 1]);
+    let mut max_d = -1.;
+    let mut split = 0usize;
+    for (i, p) in points.iter().enumerate().skip(1) {
+        let d = point_seg_dist(p.0, p.1, a.0, a.1, b.0, b.1);
+        if d > max_d {
+            max_d = d;
+            split = i;
+        }
+    }
+    if max_d > eps {
+        let mut left = simplify_polyline(&points[..=split], eps);
+        let right = simplify_polyline(&points[split..], eps);
+        left.extend(right.into_iter().skip(1));
+        left
+    } else {
+        vec![a, b]
+    }
+}
+
+/// The 8 resize handles' offsets within a unit rect (0 = top-left … 7 = left).
+const HANDLES: [(f32, f32); 8] = [
+    (0., 0.),
+    (0.5, 0.),
+    (1., 0.),
+    (1., 0.5),
+    (1., 1.),
+    (0.5, 1.),
+    (0., 1.),
+    (0., 0.5),
+];
+
+/// Swatch palette for the style panel (annotation colors).
+const SHAPE_COLORS: [u32; 14] = [
+    0xe6edf3, 0x8b949e, 0x30363d, 0x000000, 0xf85149, 0xf97316, 0xfacc15, 0x22c55e, 0x2dd4bf,
+    0x22d3ee, 0x38bdf8, 0x60a5fa, 0xa78bfa, 0xf472b6,
+];
+
 /// Normalize two canvas corners into (min_x, min_y, max_x, max_y).
 pub fn normalize_rect(a: Point<Pixels>, b: Point<Pixels>) -> (f32, f32, f32, f32) {
     (
@@ -650,6 +912,7 @@ pub enum CtxTarget {
     Canvas,
     Component(CompId),
     Wire(usize),
+    Shape(ShapeId),
 }
 
 /// Right-click context menu state (window-space position).
@@ -686,7 +949,7 @@ impl LogixApp {
             open_menu: None,
             confirm: None,
             prompt: None,
-            show_grid: cfg.show_grid,
+            home_grid: GridProps { show: cfg.show_grid, ..GridProps::default() },
             rail: RailTab::Explorer,
             rail_collapsed: false,
             comp_search: String::new(),
@@ -706,6 +969,15 @@ impl LogixApp {
             focus_handle,
             canvas_bounds,
             selected: HashSet::new(),
+            selected_shapes: HashSet::new(),
+            tool: Tool::Select,
+            shape_draft: None,
+            shape_drag: None,
+            handle_drag: None,
+            vertex_drag: None,
+            place_asset: None,
+            place_pos: None,
+            doc_img_cache: std::collections::HashMap::new(),
             marquee: None,
             clipboard: None,
             paste_count: 0,
@@ -993,7 +1265,7 @@ impl LogixApp {
         project::save_config(&project::AppConfig {
             tick_ms: self.tick_ms,
             speed_mult: self.speed_mult,
-            show_grid: self.show_grid,
+            show_grid: self.home_grid.show,
             snap_enabled: self.snap_enabled,
             autosave_enabled: self.autosave_enabled,
         });
@@ -1136,7 +1408,8 @@ impl LogixApp {
     /// Fit the whole circuit in view and centre it.
     fn fit_view(&mut self, cx: &mut Context<Self>) {
         let Some(b) = *self.canvas_bounds.borrow() else { return };
-        if self.circuit.components.is_empty() {
+        let has_shapes = !self.circuit.doc.shapes.is_empty();
+        if self.circuit.components.is_empty() && !has_shapes {
             self.zoom = 1.;
             self.pan = point(px(0.), px(0.));
             self.status = "Canvas centred".into();
@@ -1151,6 +1424,13 @@ impl LogixApp {
             min_y = min_y.min(comp.y);
             max_x = max_x.max(comp.x + w);
             max_y = max_y.max(comp.y + h);
+        }
+        for s in &self.circuit.doc.shapes {
+            let (a, b2, c, d) = shape_bbox(&s.kind);
+            min_x = min_x.min(a);
+            min_y = min_y.min(b2);
+            max_x = max_x.max(c);
+            max_y = max_y.max(d);
         }
         let (zoom, pan) = fit_transform(
             (min_x, min_y),
@@ -1310,8 +1590,7 @@ impl LogixApp {
         }
 
         // Rail search boxes: route typing into the focused field.
-        if let Some(field) = self.search_focus {
-            match key.as_str() {
+        if let Some(field) = self.search_focus {            match key.as_str() {
                 "escape" | "enter" => {
                     self.search_focus = None;
                 }
@@ -1338,6 +1617,18 @@ impl LogixApp {
             }
             cx.notify();
             cx.stop_propagation();
+            return;
+        }
+
+        // Drawing tools: Enter closes a polygon draft.
+        if key.as_str() == "enter"
+            && self
+                .shape_draft
+                .as_ref()
+                .map_or(false, |d| d.kind == DraftKind::Polygon)
+        {
+            cx.stop_propagation();
+            self.finish_draft(cx);
             return;
         }
 
@@ -1918,6 +2209,523 @@ impl LogixApp {
     }
 
     // ------------------------------------------------------------------
+    // Document layer: grid + shapes
+    // ------------------------------------------------------------------
+
+    /// Grid properties of the active view (documents carry their own grid;
+    /// Home falls back to the configured default).
+    fn grid(&self) -> GridProps {
+        if self.is_home() {
+            self.home_grid
+        } else {
+            self.circuit.doc.grid
+        }
+    }
+
+    fn toggle_grid(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            self.home_grid.show = !self.home_grid.show;
+        } else {
+            self.circuit.doc.grid.show = !self.circuit.doc.grid.show;
+        }
+        self.save_prefs();
+        let g = self.grid();
+        self.status = if g.show {
+            format!("Grid on ({}, pitch {})", grid_style_name(g.style), g.pitch).into()
+        } else {
+            "Grid off".into()
+        };
+        cx.notify();
+    }
+
+    fn set_grid_style(&mut self, style: GridStyle, cx: &mut Context<Self>) {
+        if self.is_home() {
+            self.home_grid.style = style;
+        } else {
+            self.circuit.doc.grid.style = style;
+        }
+        self.save_prefs();
+        self.status = format!("Grid: {}", grid_style_name(style)).into();
+        cx.notify();
+    }
+
+    fn cycle_grid_style(&mut self, cx: &mut Context<Self>) {
+        let next = match self.grid().style {
+            GridStyle::Lines => GridStyle::Dots,
+            GridStyle::Dots => GridStyle::Mixed,
+            GridStyle::Mixed => GridStyle::Lines,
+        };
+        self.set_grid_style(next, cx);
+    }
+
+    /// Cycle the minor pitch through Logix-compatible values (multiples of
+    /// the 8-unit snap).
+    fn cycle_grid_pitch(&mut self, cx: &mut Context<Self>) {
+        const PITCHES: [f32; 4] = [20., 40., 80., 160.];
+        let cur = self.grid().pitch;
+        let ix = PITCHES.iter().position(|p| (*p - cur).abs() < f32::EPSILON).map_or(0, |p| (p + 1) % PITCHES.len());
+        let pitch = PITCHES[ix];
+        if self.is_home() {
+            self.home_grid.pitch = pitch;
+        } else {
+            self.circuit.doc.grid.pitch = pitch;
+        }
+        self.status = format!("Grid pitch: {}", pitch).into();
+        cx.notify();
+    }
+
+    fn cycle_grid_subdiv(&mut self, cx: &mut Context<Self>) {
+        const SUBS: [u32; 4] = [5, 10, 2, 1];
+        let cur = self.grid().subdivisions;
+        let ix = SUBS.iter().position(|s| *s == cur).map_or(0, |p| (p + 1) % SUBS.len());
+        let sub = SUBS[ix];
+        if self.is_home() {
+            self.home_grid.subdivisions = sub;
+        } else {
+            self.circuit.doc.grid.subdivisions = sub;
+        }
+        self.status = format!("Major line every {} cells", sub).into();
+        cx.notify();
+    }
+
+    fn toggle_axes(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            self.home_grid.axes = !self.home_grid.axes;
+        } else {
+            self.circuit.doc.grid.axes = !self.circuit.doc.grid.axes;
+        }
+        self.status = if self.grid().axes { "Origin axes on" } else { "Origin axes off" }.into();
+        cx.notify();
+    }
+
+    /// Show/hide all annotation shapes (circuit stays untouched).
+    fn toggle_annotations(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
+        self.circuit.doc.visible = !self.circuit.doc.visible;
+        self.status = if self.circuit.doc.visible {
+            "Annotations shown".into()
+        } else {
+            "Annotations hidden".into()
+        };
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    /// Switch the active canvas tool.
+    fn set_tool(&mut self, tool: Tool, cx: &mut Context<Self>) {
+        if self.is_home() {
+            return;
+        }
+        self.shape_draft = None;
+        self.tool = tool;
+        self.status = tool.hint().into();
+        cx.notify();
+    }
+
+    /// Topmost annotation shape at a canvas point (tolerance scales with zoom).
+    fn find_shape_at(&self, pos: Point<Pixels>) -> Option<ShapeId> {
+        if !self.circuit.doc.visible {
+            return None;
+        }
+        self.circuit.doc.shape_at(f32::from(pos.x), f32::from(pos.y), 6. / self.zoom.max(0.1))
+    }
+
+    fn shapes_sorted(&self) -> Vec<Shape> {
+        self.circuit.doc.sorted().into_iter().cloned().collect()
+    }
+
+    /// Shape geometry after a handle resize: rebuild the kind from the
+    /// original geometry and the new pointer position.
+    fn handle_resize(orig: &ShapeKind, handle: usize, mx: f32, my: f32) -> Option<ShapeKind> {
+        let (x0, y0, x1, y1) = shape_bbox(orig);
+        let (mut nx0, mut ny0, mut nx1, mut ny1) = (x0, y0, x1, y1);
+        match handle {
+            0 | 6 | 7 => nx0 = mx, // W side
+            2 | 3 | 4 => nx1 = mx, // E side
+            _ => {}
+        }
+        match handle {
+            0 | 1 | 2 => ny0 = my, // N side
+            4 | 5 | 6 => ny1 = my, // S side
+            _ => {}
+        }
+        let (lx, rx) = (nx0.min(nx1), nx0.max(nx1));
+        let (ty, by) = (ny0.min(ny1), ny0.max(ny1));
+        if rx - lx < 4. || by - ty < 4. {
+            return None; // don't collapse the shape
+        }
+        Some(match orig {
+            ShapeKind::Rect { .. } => ShapeKind::Rect { x: lx, y: ty, w: rx - lx, h: by - ty },
+            ShapeKind::Image { asset, .. } => ShapeKind::Image {
+                x: lx,
+                y: ty,
+                w: rx - lx,
+                h: by - ty,
+                asset: asset.clone(),
+            },
+            ShapeKind::Ellipse { .. } => ShapeKind::Ellipse {
+                cx: (lx + rx) / 2.,
+                cy: (ty + by) / 2.,
+                rx: (rx - lx) / 2.,
+                ry: (by - ty) / 2.,
+            },
+            _ => return None,
+        })
+    }
+
+    /// Pure marquee hit-test for shapes (also used by tests).
+    fn marquee_select_shapes_at(
+        doc: &DocLayer,
+        start: Point<Pixels>,
+        cur: Point<Pixels>,
+    ) -> HashSet<ShapeId> {
+        let (x0, y0, x1, y1) = normalize_rect(start, cur);
+        doc.shapes_in_rect(x0, y0, x1, y1).into_iter().collect()
+    }
+
+    // -- Style operations on the current shape selection ----------------
+
+    fn shapes_sel_mut(&mut self, f: impl Fn(&mut Shape, ShapeId)) {
+        let ids: Vec<ShapeId> = self.selected_shapes.iter().copied().collect();
+        for id in ids {
+            if let Some(s) = self.circuit.doc.shape_mut(id) {
+                f(s, id);
+            }
+        }
+    }
+
+    fn apply_fill(&mut self, color: Option<u32>, cx: &mut Context<Self>) {
+        self.push_undo();
+        self.shapes_sel_mut(|s, _| s.style.fill = color);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn apply_stroke(&mut self, color: Option<u32>, cx: &mut Context<Self>) {
+        self.push_undo();
+        self.shapes_sel_mut(|s, _| {
+            if matches!(s.kind, ShapeKind::Text { .. }) {
+                s.style.fill = color; // text has no outline; color the glyphs
+            } else {
+                s.style.stroke = color;
+            }
+        });
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn cycle_stroke_w(&mut self, cx: &mut Context<Self>) {
+        const WIDTHS: [f32; 4] = [1., 2., 4., 8.];
+        self.push_undo();
+        self.shapes_sel_mut(|s, _| {
+            let cur = s.style.stroke_w;
+            let ix = WIDTHS.iter().position(|w| (*w - cur).abs() < f32::EPSILON).map_or(0, |p| (p + 1) % WIDTHS.len());
+            s.style.stroke_w = WIDTHS[ix];
+        });
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn toggle_dash(&mut self, cx: &mut Context<Self>) {
+        self.push_undo();
+        self.shapes_sel_mut(|s, _| {
+            s.style.dash = match s.style.dash {
+                Dash::Solid => Dash::Dashed,
+                Dash::Dashed => Dash::Solid,
+            }
+        });
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn cycle_opacity(&mut self, cx: &mut Context<Self>) {
+        const LEVELS: [f32; 4] = [1., 0.75, 0.5, 0.25];
+        self.push_undo();
+        self.shapes_sel_mut(|s, _| {
+            let cur = s.style.opacity;
+            let ix = LEVELS.iter().position(|o| (*o - cur).abs() < 0.01).map_or(0, |p| (p + 1) % LEVELS.len());
+            s.style.opacity = LEVELS[ix];
+        });
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn toggle_behind(&mut self, cx: &mut Context<Self>) {
+        self.push_undo();
+        self.shapes_sel_mut(|s, _| s.behind = !s.behind);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn toggle_lock(&mut self, cx: &mut Context<Self>) {
+        self.push_undo();
+        self.shapes_sel_mut(|s, _| s.locked = !s.locked);
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn transform_selection(&mut self, t: fn(&mut DocLayer, ShapeId), cx: &mut Context<Self>) {
+        if self.selected_shapes.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let ids: Vec<ShapeId> = self.selected_shapes.iter().copied().collect();
+        for id in ids {
+            t(&mut self.circuit.doc, id);
+        }
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    fn z_order_selection(&mut self, front: bool, cx: &mut Context<Self>) {
+        if self.selected_shapes.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let ids: Vec<ShapeId> = self.selected_shapes.iter().copied().collect();
+        if front {
+            self.circuit.doc.bring_to_front(&ids);
+        } else {
+            self.circuit.doc.send_to_back(&ids);
+        }
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    // -- Importing images ------------------------------------------------
+
+    /// Pick an image file and enter placement mode.
+    fn pick_import_image(&mut self, cx: &mut Context<Self>) {
+        self.status = "Choose an image…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let rx = cx.update(|cx| {
+                cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Add Image to Document".into()),
+                })
+            });
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let Some(path) = picked else {
+                let _ = this.update(cx, |a, cx| {
+                    a.status = "Import cancelled".into();
+                    cx.notify();
+                });
+                return;
+            };
+            let result = this.update(cx, |a, cx| a.load_image_asset(&path, cx));
+            if let Err(e) = result {
+                let _ = this.update(cx, |a, _cx| {
+                    a.status = format!("Couldn't add image: {e}").into();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Read + validate an image file and arm placement mode.
+    fn load_image_asset(&mut self, path: &PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        let data = std::fs::read(path).map_err(|e| e.to_string())?;
+        if data.len() > 4 * 1024 * 1024 {
+            return Err("file is larger than 4 MB".into());
+        }
+        let fmt = detect_image_format(&data).ok_or("unsupported image format")?;
+        let (w, h) = image_dims(&data).ok_or("couldn't read image dimensions")?;
+        let ext = match fmt {
+            ImageFormat::Png => "png",
+            ImageFormat::Jpeg => "jpg",
+            ImageFormat::Webp => "webp",
+            ImageFormat::Gif => "gif",
+            ImageFormat::Bmp => "bmp",
+            // SVGs are rasterized to PNG at import time.
+            _ => "png",
+        };
+        let asset = Arc::new(ImageAsset { data, fmt: ext.to_string() });
+        // Scale to fit a comfortable placing box (canvas units ≈ px @ 1:1).
+        let max_edge = 480.;
+        let scale = (max_edge / w.max(1.)).min(max_edge / h.max(1.)).min(1.);
+        self.place_asset = Some((asset, w * scale, h * scale));
+        self.place_pos = None;
+        self.status = "Click to place the image · Esc cancels".into();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Pick an SVG file, rasterize it, and enter placement mode.
+    fn pick_import_svg(&mut self, cx: &mut Context<Self>) {
+        self.status = "Choose an SVG…".into();
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let rx = cx.update(|cx| {
+                cx.prompt_for_paths(gpui::PathPromptOptions {
+                    files: true,
+                    directories: false,
+                    multiple: false,
+                    prompt: Some("Add SVG to Document".into()),
+                })
+            });
+            let picked = match rx {
+                Ok(rx) => match rx.await {
+                    Ok(Ok(Some(paths))) => paths.into_iter().next(),
+                    _ => None,
+                },
+                Err(_) => None,
+            };
+            let Some(path) = picked else {
+                let _ = this.update(cx, |a, cx| {
+                    a.status = "Import cancelled".into();
+                    cx.notify();
+                });
+                return;
+            };
+            let result = this.update(cx, |a, cx| a.load_svg_asset(&path, cx));
+            if let Err(e) = result {
+                let _ = this.update(cx, |a, _cx| {
+                    a.status = format!("Couldn't add SVG: {e}").into();
+                });
+            }
+        })
+        .detach();
+    }
+
+    /// Rasterize an SVG (4× bake for zoom sharpness) and arm placement.
+    fn load_svg_asset(&mut self, path: &PathBuf, cx: &mut Context<Self>) -> Result<(), String> {
+        let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err("file is larger than 4 MB".into());
+        }
+        let (png, w, h) = rasterize_svg(&bytes)?;
+        let asset = Arc::new(ImageAsset { data: png, fmt: "png".into() });
+        let max_edge = 480.;
+        let scale = (max_edge / w.max(1.)).min(max_edge / h.max(1.)).min(1.);
+        self.place_asset = Some((asset, w * scale, h * scale));
+        self.place_pos = None;
+        self.status = "Click to place the graphic · Esc cancels".into();
+        cx.notify();
+        Ok(())
+    }
+
+    /// Drop the armed image asset at a canvas position.
+    fn place_image_at(&mut self, c: Point<Pixels>, cx: &mut Context<Self>) {
+        let Some((asset, w, h)) = self.place_asset.take() else { return };
+        let x = self.snap_v(f32::from(c.x) - w / 2.);
+        let y = self.snap_v(f32::from(c.y) - h / 2.);
+        self.push_undo();
+        let id = self.circuit.doc.add(
+            ShapeKind::Image { x, y, w, h, asset },
+            ShapeStyle::default(),
+            false,
+        );
+        self.selected.clear();
+        self.selected_shapes = HashSet::from([id]);
+        self.place_pos = None;
+        self.status = "Image placed — drag to move, handles resize".into();
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    // -- Shape editing ----------------------------------------------------
+
+    /// Insert a finished shape from the active draft.
+    fn finish_draft(&mut self, cx: &mut Context<Self>) {
+        let Some(draft) = self.shape_draft.take() else { return };
+        if self.is_home() {
+            return;
+        }
+        match draft.finish(self.snap_enabled) {
+            Some(kind) => {
+                self.push_undo();
+                let id = self.circuit.doc.add(kind, ShapeStyle::default(), false);
+                self.selected.clear();
+                self.selected_shapes = HashSet::from([id]);
+                self.status = "Shape added — drag to move, style panel to restyle".into();
+                self.mark_dirty();
+            }
+            None => {
+                self.status = "Too small — nothing added".into();
+            }
+        }
+        cx.notify();
+    }
+
+    /// Add a text shape (prompt flow). Geometry is finalized on confirm.
+    fn add_text_shape(&mut self, at: (f32, f32), text: &str, cx: &mut Context<Self>) {
+        if self.is_home() || text.trim().is_empty() {
+            return;
+        }
+        self.push_undo();
+        let id = self.circuit.doc.add(
+            ShapeKind::Text {
+                x: self.snap_v(at.0),
+                y: self.snap_v(at.1),
+                text: text.trim().to_string(),
+                size: 18.,
+            },
+            ShapeStyle::default(),
+            false,
+        );
+        self.selected.clear();
+        self.selected_shapes = HashSet::from([id]);
+        self.status = "Text added — drag to move, right-click to edit".into();
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    /// Delete the selected shapes (part of the Delete action).
+    fn delete_selected_shapes(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() || self.selected_shapes.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let ids: Vec<ShapeId> = self.selected_shapes.iter().copied().collect();
+        for id in ids {
+            self.circuit.doc.remove(id);
+        }
+        self.selected_shapes.clear();
+        self.status = "Deleted".into();
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    /// Duplicate the selected shapes, offset down-right, on top.
+    fn duplicate_selected_shapes(&mut self, cx: &mut Context<Self>) {
+        if self.is_home() || self.selected_shapes.is_empty() {
+            return;
+        }
+        let ids: HashSet<ShapeId> = self.selected_shapes.iter().copied().collect();
+        let shapes = self.circuit.doc.copy_shapes(&ids);
+        if shapes.is_empty() {
+            return;
+        }
+        self.push_undo();
+        let new_ids = self.circuit.doc.paste_shapes(&shapes, 32., 32.);
+        self.selected_shapes = new_ids.into_iter().collect();
+        self.status = format!("Duplicated {} shape(s)", shapes.len()).into();
+        self.mark_dirty();
+        cx.notify();
+    }
+
+    /// Clear shape selection state (used by canvas interactions).
+    fn clear_shape_state(&mut self) {
+        self.shape_draft = None;
+        self.shape_drag = None;
+        self.handle_drag = None;
+        self.vertex_drag = None;
+        self.place_asset = None;
+        self.place_pos = None;
+    }
+
+    // ------------------------------------------------------------------
     // Canvas interactions
     // ------------------------------------------------------------------
 
@@ -1933,9 +2741,17 @@ impl LogixApp {
         let Some(c) = self.to_canvas(ev.position) else {
             return;
         };
+        let cc = (f32::from(c.x), f32::from(c.y));
         match ev.button {
             MouseButton::Right => {
-                if self.pending_from.is_some() {
+                // Drawing gets first dibs: right-click backs out of it.
+                if self.shape_draft.take().is_some() {
+                    self.status = "Drawing cancelled".into();
+                    cx.notify();
+                } else if self.place_asset.take().is_some() {
+                    self.status = "Image placement cancelled".into();
+                    cx.notify();
+                } else if self.pending_from.is_some() {
                     // Right-click cancels a pending wire.
                     self.pending_from = None;
                     self.status = "Wire cancelled".into();
@@ -1948,10 +2764,16 @@ impl LogixApp {
                 }
             }
             MouseButton::Left => {
-                if self.pending_from.is_some() {
+                if self.place_asset.is_some() {
+                    self.place_image_at(c, cx);
+                } else if self.pending_from.is_some() {
                     self.pending_from = None;
                     self.status = "Wire cancelled".into();
                     cx.notify();
+                } else if self.tool != Tool::Select {
+                    self.start_draft(cc, ev.click_count, cx);
+                } else if let Some(id) = self.find_shape_at(c) {
+                    self.begin_shape_interaction(id, c, ev.modifiers.control, cx);
                 } else {
                     // Left-drag on empty space is a marquee selection.
                     self.marquee = Some((c, c));
@@ -1959,6 +2781,148 @@ impl LogixApp {
             }
             _ => {}
         }
+    }
+
+    /// Begin a shape draft with the active tool (or add a polygon vertex /
+    /// close on double-click).
+    fn start_draft(&mut self, cc: (f32, f32), click_count: usize, cx: &mut Context<Self>) {
+        if self.tool == Tool::Polygon && click_count >= 2 {
+            // Double-click closes the polygon.
+            self.finish_draft(cx);
+            return;
+        }
+        // Click-click mode: a second press finalizes the pending draft.
+        let rect_pending = self.shape_draft.as_ref().map_or(false, |d| d.kind == DraftKind::Rect);
+        let ellipse_pending = self.shape_draft.as_ref().map_or(false, |d| d.kind == DraftKind::Ellipse);
+        let tri_pending = self.shape_draft.as_ref().map_or(false, |d| d.kind == DraftKind::Triangle);
+        match self.tool {
+            Tool::Rect => {
+                if rect_pending {
+                    self.finish_draft(cx);
+                } else {
+                    self.shape_draft = Some(ShapeDraft::new(DraftKind::Rect, cc));
+                }
+            }
+            Tool::Ellipse => {
+                if ellipse_pending {
+                    self.finish_draft(cx);
+                } else {
+                    self.shape_draft = Some(ShapeDraft::new(DraftKind::Ellipse, cc));
+                }
+            }
+            Tool::Triangle => {
+                if tri_pending {
+                    self.finish_draft(cx);
+                } else {
+                    self.shape_draft = Some(ShapeDraft::new(DraftKind::Triangle, cc));
+                }
+            }
+            Tool::Pencil => self.shape_draft = Some(ShapeDraft::new(DraftKind::Pencil, cc)),
+            Tool::Polygon => match &mut self.shape_draft {
+                Some(d) if d.kind == DraftKind::Polygon => {
+                    d.pts.push(cc);
+                    d.cur = cc;
+                }
+                _ => self.shape_draft = Some(ShapeDraft::new(DraftKind::Polygon, cc)),
+            },
+            Tool::Text => {
+                self.prompt = Some(TextPrompt {
+                    title: "Add Text".into(),
+                    label: "TEXT".into(),
+                    value: String::new(),
+                    action: PromptAction::ShapeText { at: cc },
+                });
+            }
+            Tool::Select => {}
+        }
+        cx.notify();
+    }
+
+    /// Start moving/resizing the shape under the pointer.
+    fn begin_shape_interaction(&mut self, id: ShapeId, c: Point<Pixels>, ctrl: bool, cx: &mut Context<Self>) {
+        let single = self.selected_shapes.len() == 1 && self.selected_shapes.contains(&id);
+        if single && !ctrl {
+            if let Some(h) = self.handle_at(id, c) {
+                if let Some(orig) = self.circuit.doc.shape(id).map(|s| s.kind.clone()) {
+                    self.handle_drag = Some(HandleDrag { id, handle: h, orig });
+                    cx.notify();
+                    return;
+                }
+            }
+            if let Some(v) = self.vertex_at(id, c) {
+                self.vertex_drag = Some(v);
+                cx.notify();
+                return;
+            }
+        }
+        if ctrl {
+            if self.selected_shapes.contains(&id) {
+                self.selected_shapes.remove(&id);
+            } else {
+                self.selected_shapes.insert(id);
+            }
+            self.status = format!("{} selected", self.selected_shapes.len()).into();
+            cx.notify();
+            return;
+        }
+        if !self.selected_shapes.contains(&id) {
+            self.selected.clear();
+            self.selected_shapes = HashSet::from([id]);
+        }
+        let origins = self
+            .circuit
+            .doc
+            .shapes
+            .iter()
+            .filter(|s| self.selected_shapes.contains(&s.id))
+            .cloned()
+            .collect();
+        // Undo snapshot is pushed on the first real move, like component drags.
+        self.shape_drag = Some(ShapeDrag {
+            down: (f32::from(c.x), f32::from(c.y)),
+            origins,
+            undo_committed: false,
+        });
+        cx.notify();
+    }
+
+    /// Resize handle index under the pointer for the single selected shape.
+    fn handle_at(&self, id: ShapeId, c: Point<Pixels>) -> Option<usize> {
+        let s = self.circuit.doc.shape(id)?;
+        if s.locked || !matches!(s.kind, ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } | ShapeKind::Image { .. }) {
+            return None;
+        }
+        let (x0, y0, x1, y1) = shape_bbox(&s.kind);
+        let w = x1 - x0;
+        let h = y1 - y0;
+        let hit = 8. / self.zoom.max(0.1);
+        for (ix, (fx, fy)) in HANDLES.iter().enumerate() {
+            let hx = x0 + fx * w;
+            let hy = y0 + fy * h;
+            if (f32::from(c.x) - hx).abs() <= hit && (f32::from(c.y) - hy).abs() <= hit {
+                return Some(ix);
+            }
+        }
+        None
+    }
+
+    /// Vertex index under the pointer for the single selected polygon/freehand.
+    fn vertex_at(&self, id: ShapeId, c: Point<Pixels>) -> Option<VertexDrag> {
+        let s = self.circuit.doc.shape(id)?;
+        if s.locked {
+            return None;
+        }
+        let points: &Vec<(f32, f32)> = match &s.kind {
+            ShapeKind::Polygon { points } | ShapeKind::Freehand { points } => points,
+            _ => return None,
+        };
+        let hit = 7. / self.zoom.max(0.1);
+        for (ix, (vx, vy)) in points.iter().enumerate() {
+            if (f32::from(c.x) - vx).abs() <= hit && (f32::from(c.y) - vy).abs() <= hit {
+                return Some(VertexDrag { id, ix });
+            }
+        }
+        None
     }
 
     fn canvas_mouse_move(&mut self, ev: &MouseMoveEvent, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1970,14 +2934,31 @@ impl LogixApp {
             && self.panning_from.is_none()
             && self.pending_from.is_none()
             && self.marquee.is_none()
+            && self.shape_draft.is_none()
+            && self.shape_drag.is_none()
+            && self.handle_drag.is_none()
+            && self.vertex_drag.is_none()
+            && self.place_asset.is_none()
         {
             return;
         }
         let Some(c) = self.to_canvas(ev.position) else {
             return;
         };
+        let cc = (f32::from(c.x), f32::from(c.y));
 
-        let interactive = self.dragging.is_some() || self.panning_from.is_some() || self.marquee.is_some();
+        if self.place_asset.is_some() {
+            self.place_pos = Some(cc);
+            cx.notify();
+            return;
+        }
+
+        let interactive = self.dragging.is_some()
+            || self.panning_from.is_some()
+            || self.marquee.is_some()
+            || self.shape_drag.is_some()
+            || self.handle_drag.is_some()
+            || self.vertex_drag.is_some();
         if interactive {
             // Throttle redraws during drags to ~60fps even under high event rates.
             let now = std::time::Instant::now();
@@ -1993,15 +2974,83 @@ impl LogixApp {
                 let dy = f32::from(c.y - d.down.y);
                 !d.undo_committed && (dx * dx + dy * dy).sqrt() >= 5. / self.zoom.max(0.1)
             }
-            None => false,
+            None => match &self.shape_drag {
+                Some(d) => {
+                    let dx = cc.0 - d.down.0;
+                    let dy = cc.1 - d.down.1;
+                    !d.undo_committed && (dx * dx + dy * dy).sqrt() >= 5. / self.zoom.max(0.1)
+                }
+                None => false,
+            },
         };
         if need_drag_undo {
             self.push_undo();
             if let Some(d) = self.dragging.as_mut() {
                 d.undo_committed = true;
             }
+            if let Some(d) = self.shape_drag.as_mut() {
+                d.undo_committed = true;
+            }
         }
-        if let Some(d) = self.dragging.as_mut() {
+        if let Some(d) = self.shape_drag.as_mut() {
+            let dx = cc.0 - d.down.0;
+            let dy = cc.1 - d.down.1;
+            let (snap_dx, snap_dy) = if self.snap_enabled {
+                let nx = Self::snap(d.down.0 + dx);
+                let ny = Self::snap(d.down.1 + dy);
+                (nx - d.down.0, ny - d.down.1)
+            } else {
+                (dx, dy)
+            };
+            // Rebuild every dragged shape from its press-time geometry.
+            for orig in &d.origins.clone() {
+                let id = orig.id;
+                if let Some(s) = self.circuit.doc.shape_mut(id) {
+                    s.kind = orig.kind.clone();
+                }
+            }
+            for orig in &d.origins {
+                self.circuit.doc.translate(orig.id, snap_dx, snap_dy);
+            }
+        } else if let Some(hd) = self.handle_drag.as_ref() {
+            let (hid, hhandle) = (hd.id, hd.handle);
+            let orig = hd.orig.clone();
+            if let Some(kind) = Self::handle_resize(&orig, hhandle, cc.0, cc.1) {
+                if let Some(s) = self.circuit.doc.shape_mut(hid) {
+                    s.kind = kind;
+                }
+            }
+        } else if let Some(vd) = self.vertex_drag {
+            let nx = if self.snap_enabled { Self::snap(cc.0) } else { cc.0 };
+            let ny = if self.snap_enabled { Self::snap(cc.1) } else { cc.1 };
+            if let Some(s) = self.circuit.doc.shape_mut(vd.id) {
+                if let Some(points) = match &mut s.kind {
+                    ShapeKind::Polygon { points } | ShapeKind::Freehand { points } => Some(points),
+                    _ => None,
+                } {
+                    if let Some(p) = points.get_mut(vd.ix) {
+                        *p = (nx, ny);
+                    }
+                }
+            }
+        } else if let Some(d) = self.shape_draft.as_mut() {
+            if ev.pressed_button == Some(MouseButton::Left) {
+                d.dragged = true;
+            }
+            match d.kind {
+                DraftKind::Pencil => {
+                    if ev.pressed_button == Some(MouseButton::Left) {
+                        if let Some(last) = d.pts.last() {
+                            let dist = ((cc.0 - last.0).powi(2) + (cc.1 - last.1).powi(2)).sqrt();
+                            if dist >= 3. / self.zoom.max(0.1) {
+                                d.pts.push(cc);
+                            }
+                        }
+                    }
+                }
+                _ => d.cur = cc,
+            }
+        } else if let Some(d) = self.dragging.as_mut() {
             let dx = f32::from(c.x - d.down.x);
             let dy = f32::from(c.y - d.down.y);
             // Commit the undo snapshot on the first real move (not a click).
@@ -2023,10 +3072,10 @@ impl LogixApp {
             self.pan.x = px((f32::from(self.panning_start_pan.x) + dx).clamp(-8000., 8000.));
             self.pan.y = px((f32::from(self.panning_start_pan.y) + dy).clamp(-8000., 8000.));
         } else if self.marquee.is_some() {
-            // Live marquee selection.
+            // Live marquee selection (components and shapes).
             self.marquee = Some((self.marquee.unwrap().0, c));
-            let sel = self.marquee_select(c);
-            self.selected = sel;
+            self.selected = self.marquee_select(c);
+            self.selected_shapes = Self::marquee_select_shapes_at(&self.circuit.doc, self.marquee.unwrap().0, c);
         } else if self.pending_from.is_some() {
             self.pending_end = c;
         }
@@ -2067,25 +3116,32 @@ impl LogixApp {
             return;
         }
         self.selected = self.circuit.components.keys().copied().collect();
-        self.status = format!("{} selected", self.selected.len()).into();
+        self.selected_shapes = self.circuit.doc.shapes.iter().map(|s| s.id).collect();
+        let n = self.selected.len() + self.selected_shapes.len();
+        self.status = format!("{} selected", n).into();
         cx.notify();
     }
 
     fn do_copy(&mut self, cx: &mut Context<Self>) {
-        if self.is_home() || self.selected.is_empty() {
+        if self.is_home() || (self.selected.is_empty() && self.selected_shapes.is_empty()) {
             return;
         }
-        self.clipboard = Some(self.circuit.copy_selection(&self.selected));
+        let mut payload = self.circuit.copy_selection(&self.selected);
+        payload.shapes = self.circuit.doc.copy_shapes(&self.selected_shapes);
+        self.clipboard = Some(payload);
         self.paste_count = 0;
-        self.status = format!("Copied {} component(s)", self.selected.len()).into();
+        let n = self.selected.len() + self.selected_shapes.len();
+        self.status = format!("Copied {} item(s)", n).into();
         cx.notify();
     }
 
     fn do_cut(&mut self, cx: &mut Context<Self>) {
-        if self.is_home() || self.selected.is_empty() {
+        if self.is_home() || (self.selected.is_empty() && self.selected_shapes.is_empty()) {
             return;
         }
-        self.clipboard = Some(self.circuit.copy_selection(&self.selected));
+        let mut payload = self.circuit.copy_selection(&self.selected);
+        payload.shapes = self.circuit.doc.copy_shapes(&self.selected_shapes);
+        self.clipboard = Some(payload);
         self.paste_count = 0;
         self.push_undo();
         let ids: Vec<CompId> = self.selected.iter().copied().collect();
@@ -2095,9 +3151,14 @@ impl LogixApp {
                 self.pending_from = None;
             }
         }
+        let shape_ids: Vec<ShapeId> = self.selected_shapes.iter().copied().collect();
+        for id in shape_ids {
+            self.circuit.doc.remove(id);
+        }
         self.selected.clear();
+        self.selected_shapes.clear();
         self.mark_dirty();
-        self.status = format!("Cut {} component(s)", ids.len()).into();
+        self.status = "Cut".into();
         self.settle_now(cx);
     }
 
@@ -2110,7 +3171,7 @@ impl LogixApp {
             cx.notify();
             return;
         };
-        if payload.components.is_empty() {
+        if payload.components.is_empty() && payload.shapes.is_empty() {
             self.status = "Clipboard is empty".into();
             cx.notify();
             return;
@@ -2119,10 +3180,13 @@ impl LogixApp {
         let d = 32. * self.paste_count.min(8) as f32;
         self.push_undo();
         let new_ids = self.circuit.paste_payload(&payload, d, d);
+        let new_shapes = self.circuit.doc.paste_shapes(&payload.shapes, d, d);
         self.selected = new_ids.into_iter().collect();
+        self.selected_shapes = new_shapes.into_iter().collect();
         project::refresh_instances(&mut self.circuit, &self.ic_lib);
         self.mark_dirty();
-        self.status = format!("Pasted {} component(s)", payload.components.len()).into();
+        let n = self.selected.len() + self.selected_shapes.len();
+        self.status = format!("Pasted {} item(s)", n).into();
         self.settle_now(cx);
     }
 
@@ -2213,7 +3277,27 @@ impl LogixApp {
             MouseButton::Left => {}
             _ => return,
         }
-        if let Some(d) = self.dragging.take() {
+        if let Some(_hd) = self.handle_drag.take() {
+            self.mark_dirty();
+        } else if self.vertex_drag.take().is_some() {
+            self.mark_dirty();
+        } else if let Some(sd) = self.shape_drag.take() {
+            if let Some(c) = self.to_canvas(ev.position) {
+                // A click = press and release within a few screen pixels.
+                let moved = ((f32::from(c.x) - sd.down.0).powi(2) + (f32::from(c.y) - sd.down.1).powi(2)).sqrt();
+                if moved >= 5. / self.zoom.max(0.1) {
+                    // An actual drag-move: the document changed.
+                    self.mark_dirty();
+                }
+            }
+        } else if self.shape_draft.as_ref().map_or(false, |d| d.kind != DraftKind::Polygon) {
+            // Drag-drawn drafts (rect / ellipse / triangle) finish on a drag
+            // release; a plain click keeps the draft for click-click mode.
+            // Pencil always finishes (points only accumulate while pressed).
+            if self.shape_draft.as_ref().map_or(false, |d| d.dragged || d.kind == DraftKind::Pencil) {
+                self.finish_draft(cx);
+            }
+        } else if let Some(d) = self.dragging.take() {
             if let Some(c) = self.to_canvas(ev.position) {
                 // A click = press and release within a few screen pixels.
                 let moved = (f32::from(c.x - d.down.x).powi(2) + f32::from(c.y - d.down.y).powi(2)).sqrt();
@@ -2329,11 +3413,13 @@ impl LogixApp {
             // Marquee finished on release (selection was updated live).
             if let Some(c) = self.to_canvas(ev.position) {
                 self.selected = Self::marquee_select_at(&self.circuit, start, c);
+                self.selected_shapes = Self::marquee_select_shapes_at(&self.circuit.doc, start, c);
             }
-            self.status = if self.selected.is_empty() {
+            let n = self.selected.len() + self.selected_shapes.len();
+            self.status = if n == 0 {
                 "Selection cleared".into()
             } else {
-                format!("{} selected", self.selected.len()).into()
+                format!("{} selected", n).into()
             };
         }
         self.panning_from = None;
@@ -2385,6 +3471,12 @@ impl LogixApp {
     }
 
     fn component_mouse_down(&mut self, id: CompId, pos: Point<Pixels>, ctrl: bool, cx: &mut Context<Self>) {
+        // Drawing tools and image placement let clicks fall through to the
+        // canvas — components must not swallow them (same rule as the
+        // right-click context menu gotcha).
+        if self.tool != Tool::Select || self.place_asset.is_some() {
+            return;
+        }
         let Some(c) = self.to_canvas(pos) else {
             return;
         };
@@ -2607,9 +3699,39 @@ impl LogixApp {
         cx.notify();
     }
 
-    fn cancel_pending(&mut self, _: &CancelPending, _w: &mut Window, cx: &mut Context<Self>) {
+    fn cancel_pending(&mut self, _: &CancelPending, _w: &mut Window, cx: &mut Context<Self>) {        // Esc cascade: finish/cancel the drawing state first, then the
+        // overlays and selection.
+        if let Some(d) = self.shape_draft.as_ref() {
+            if d.kind == DraftKind::Polygon && d.pts.len() > 1 {
+                // Back out the last polygon vertex.
+                if let Some(d) = self.shape_draft.as_mut() {
+                    d.pts.pop();
+                    if let Some(last) = d.pts.last() {
+                        d.cur = *last;
+                    }
+                }
+                self.status = "Vertex removed".into();
+                cx.notify();
+                return;
+            }
+            self.shape_draft = None;
+            self.status = "Drawing cancelled".into();
+            cx.notify();
+            return;
+        }
+        if self.tool != Tool::Select {
+            self.set_tool(Tool::Select, cx);
+            return;
+        }
+        if self.place_asset.take().is_some() {
+            self.place_pos = None;
+            self.status = "Image placement cancelled".into();
+            cx.notify();
+            return;
+        }
         self.pending_from = None;
         self.selected.clear();
+        self.selected_shapes.clear();
         self.marquee = None;
         self.context_menu = None;
         self.palette = None;
@@ -2625,6 +3747,29 @@ impl LogixApp {
         cx: &mut Context<Self>,
     ) {
         self.duplicate_selected_now(cx);
+    }
+
+    // Document tool / import actions.
+    fn tool_pencil(&mut self, _: &ToolPencil, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_tool(Tool::Pencil, cx);
+    }
+    fn tool_text(&mut self, _: &ToolText, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_tool(Tool::Text, cx);
+    }
+    fn tool_rect(&mut self, _: &ToolRect, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_tool(Tool::Rect, cx);
+    }
+    fn tool_ellipse(&mut self, _: &ToolEllipse, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_tool(Tool::Ellipse, cx);
+    }
+    fn tool_polygon(&mut self, _: &ToolPolygon, _w: &mut Window, cx: &mut Context<Self>) {
+        self.set_tool(Tool::Polygon, cx);
+    }
+    fn import_image(&mut self, _: &ImportImage, _w: &mut Window, cx: &mut Context<Self>) {
+        self.pick_import_image(cx);
+    }
+    fn import_svg(&mut self, _: &ImportSvg, _w: &mut Window, cx: &mut Context<Self>) {
+        self.pick_import_svg(cx);
     }
 
     fn toggle_run(&mut self, _: &ToggleRun, _w: &mut Window, cx: &mut Context<Self>) {
@@ -2696,6 +3841,8 @@ impl LogixApp {
         self.push_undo();
         self.circuit = Circuit::empty();
         self.selected.clear();
+        self.selected_shapes.clear();
+        self.doc_img_cache.clear();
         self.pending_from = None;
         self.status = "Canvas cleared".into();
         self.mark_dirty();
@@ -2718,6 +3865,8 @@ impl LogixApp {
         }
         self.circuit = Circuit::demo();
         self.selected.clear();
+        self.selected_shapes.clear();
+        self.doc_img_cache.clear();
         self.pending_from = None;
         self.status = "Demo circuit loaded (half adder + blinker)".into();
         self.mark_dirty();
@@ -2818,6 +3967,7 @@ impl LogixApp {
             }
             tab.circuit = self.circuit.clone();
             tab.selection = self.selected.clone();
+            tab.shape_selection = self.selected_shapes.clone();
             tab.pan = self.pan;
             tab.zoom = self.zoom;
             if tab.path.is_none() && tab.circuit.components.is_empty() && tab.format == DocFormat::Circuit {
@@ -2831,6 +3981,7 @@ impl LogixApp {
         if let Some(tab) = self.tabs.get(ix) {
             self.circuit = tab.circuit.clone();
             self.selected = tab.selection.clone();
+            self.selected_shapes = tab.shape_selection.clone();
             self.pan = tab.pan;
             self.zoom = tab.zoom;
             self.pending_from = None;
@@ -2842,6 +3993,8 @@ impl LogixApp {
             self.width_menu = None;
             self.ram_editor = None;
             self.dialog = None;
+            self.doc_img_cache.clear();
+            self.clear_shape_state();
             self.undo_stack.clear();
             self.redo_stack.clear();
             self.circuit.rebuild_sim_state_capped(project::MAX_IC_DEPTH);
@@ -2907,6 +4060,7 @@ impl LogixApp {
             ic: None,
             ic_desc: String::new(),
             selection: HashSet::new(),
+            shape_selection: HashSet::new(),
             pan: point(px(0.), px(0.)),
             zoom: self.zoom,
         });
@@ -2994,6 +4148,7 @@ impl LogixApp {
             ic: Some(doc.def),
             ic_desc: doc.description,
             selection: HashSet::new(),
+            shape_selection: HashSet::new(),
             pan: point(px(0.), px(0.)),
             zoom: self.zoom,
         });
@@ -3736,7 +4891,21 @@ impl LogixApp {
                 items.push(it("Zoom Out", "-", no_home, MenuAction::ZoomOut));
                 items.push(it("Zoom 1:1", "", no_home, MenuAction::Zoom11));
                 items.push(it("Fit Circuit", "F", no_home, MenuAction::Fit));
-                items.push(it(if self.show_grid { "✓ Grid" } else { "Grid" }, "", true, MenuAction::ToggleGrid));
+                items.push(it(if self.grid().show { "✓ Grid" } else { "Grid" }, "", true, MenuAction::ToggleGrid));
+                items.push(it("Grid Style", "", true, MenuAction::GridStyleNext));
+                items.push(it("Grid Pitch", "", true, MenuAction::GridPitchNext));
+                items.push(it("Major Line Every", "", true, MenuAction::GridSubdivNext));
+                items.push(it(if self.grid().axes { "✓ Origin Axes" } else { "Origin Axes" }, "", true, MenuAction::ToggleAxes));
+                items.push(sep());
+                items.push(it(if self.is_home() || self.circuit.doc.visible { "✓ Annotations" } else { "Annotations" }, "", !self.is_home(), MenuAction::ToggleAnnotations));
+                items.push(it(if self.tool == Tool::Pencil { "● Pencil" } else { "Pencil" }, "P", no_home, MenuAction::ToolPencil));
+                items.push(it(if self.tool == Tool::Text { "● Text" } else { "Text" }, "X", no_home, MenuAction::ToolText));
+                items.push(it(if self.tool == Tool::Rect { "● Rectangle" } else { "Rectangle" }, "R", no_home, MenuAction::ToolRect));
+                items.push(it(if self.tool == Tool::Ellipse { "● Ellipse" } else { "Ellipse" }, "O", no_home, MenuAction::ToolEllipse));
+                items.push(it(if self.tool == Tool::Triangle { "● Triangle" } else { "Triangle" }, "", no_home, MenuAction::ToolTriangle));
+                items.push(it(if self.tool == Tool::Polygon { "● Polygon" } else { "Polygon" }, "G", no_home, MenuAction::ToolPolygon));
+                items.push(it("Add Image…", "Ctrl+I", no_home, MenuAction::ImportImage));
+                items.push(it("Add SVG…", "Ctrl+G", no_home, MenuAction::ImportSvg));
             }
             MenuId::Place => {
                 for (i, k) in ALL_KINDS.iter().enumerate() {
@@ -3861,10 +5030,22 @@ impl LogixApp {
             }
             MenuAction::Fit => self.fit_view(cx),
             MenuAction::ToggleGrid => {
-                self.show_grid = !self.show_grid;
-                self.save_prefs();
-                cx.notify();
+                self.toggle_grid(cx);
             }
+            MenuAction::GridStyleNext => self.cycle_grid_style(cx),
+            MenuAction::GridPitchNext => self.cycle_grid_pitch(cx),
+            MenuAction::GridSubdivNext => self.cycle_grid_subdiv(cx),
+            MenuAction::ToggleAxes => self.toggle_axes(cx),
+            MenuAction::ToggleAnnotations => self.toggle_annotations(cx),
+            MenuAction::ToolSelect => self.set_tool(Tool::Select, cx),
+            MenuAction::ToolPencil => self.set_tool(Tool::Pencil, cx),
+            MenuAction::ToolText => self.set_tool(Tool::Text, cx),
+            MenuAction::ToolRect => self.set_tool(Tool::Rect, cx),
+            MenuAction::ToolEllipse => self.set_tool(Tool::Ellipse, cx),
+            MenuAction::ToolTriangle => self.set_tool(Tool::Triangle, cx),
+            MenuAction::ToolPolygon => self.set_tool(Tool::Polygon, cx),
+            MenuAction::ImportImage => self.pick_import_image(cx),
+            MenuAction::ImportSvg => self.pick_import_svg(cx),
             MenuAction::ToggleRun => self.do_toggle_run(cx),
             MenuAction::CycleSpeed => self.do_cycle_speed(cx),
             MenuAction::CycleTurbo => self.do_cycle_turbo(cx),
@@ -3950,6 +5131,19 @@ impl LogixApp {
             PaletteEntry { label: "Zoom In".into(), hint: "+".into(), action: MenuAction::ZoomIn },
             PaletteEntry { label: "Zoom Out".into(), hint: "-".into(), action: MenuAction::ZoomOut },
             PaletteEntry { label: "Toggle Grid".into(), hint: "".into(), action: MenuAction::ToggleGrid },
+            PaletteEntry { label: "Grid Style (lines / dots / mixed)".into(), hint: "".into(), action: MenuAction::GridStyleNext },
+            PaletteEntry { label: "Grid Pitch".into(), hint: "".into(), action: MenuAction::GridPitchNext },
+            PaletteEntry { label: "Toggle Origin Axes".into(), hint: "".into(), action: MenuAction::ToggleAxes },
+            PaletteEntry { label: "Show/Hide Annotations".into(), hint: "".into(), action: MenuAction::ToggleAnnotations },
+            PaletteEntry { label: "Select Tool".into(), hint: "Esc".into(), action: MenuAction::ToolSelect },
+            PaletteEntry { label: "Pencil Tool".into(), hint: "P".into(), action: MenuAction::ToolPencil },
+            PaletteEntry { label: "Text Tool".into(), hint: "X".into(), action: MenuAction::ToolText },
+            PaletteEntry { label: "Rectangle Tool".into(), hint: "R".into(), action: MenuAction::ToolRect },
+            PaletteEntry { label: "Ellipse Tool".into(), hint: "O".into(), action: MenuAction::ToolEllipse },
+            PaletteEntry { label: "Triangle Tool".into(), hint: "".into(), action: MenuAction::ToolTriangle },
+            PaletteEntry { label: "Polygon Tool".into(), hint: "G".into(), action: MenuAction::ToolPolygon },
+            PaletteEntry { label: "Add Image…".into(), hint: "Ctrl+I".into(), action: MenuAction::ImportImage },
+            PaletteEntry { label: "Add SVG…".into(), hint: "Ctrl+G".into(), action: MenuAction::ImportSvg },
             PaletteEntry { label: "Settings…".into(), hint: "Ctrl+,".into(), action: MenuAction::Settings },
             PaletteEntry { label: "Keyboard Shortcuts".into(), hint: "F1".into(), action: MenuAction::Shortcuts },
             PaletteEntry { label: "About Logix".into(), hint: "".into(), action: MenuAction::About },
@@ -4231,7 +5425,7 @@ impl LogixApp {
 
     /// Delete via menu or action (shared body).
     fn delete_selected_now(&mut self, cx: &mut Context<Self>) {
-        if self.is_home() || self.selected.is_empty() {
+        if self.is_home() || (self.selected.is_empty() && self.selected_shapes.is_empty()) {
             return;
         }
         self.push_undo();
@@ -4240,6 +5434,7 @@ impl LogixApp {
             self.remove_component_nosel(id, cx);
         }
         self.selected.clear();
+        self.delete_selected_shapes(cx);
         self.status = "Deleted".into();
         self.mark_dirty();
         cx.notify();
@@ -4259,19 +5454,23 @@ impl LogixApp {
     /// Duplicate via menu or action (shared body). Duplicates the whole
     /// selection at once, preserving internal wires.
     fn duplicate_selected_now(&mut self, cx: &mut Context<Self>) {
-        if self.is_home() || self.selected.is_empty() {
+        if self.is_home() || (self.selected.is_empty() && self.selected_shapes.is_empty()) {
             return;
         }
-        let payload = self.circuit.copy_selection(&self.selected);
-        if payload.components.is_empty() {
-            return;
+        if self.selected_shapes.is_empty() {
+            let payload = self.circuit.copy_selection(&self.selected);
+            if payload.components.is_empty() {
+                return;
+            }
+            self.push_undo();
+            let new_ids = self.circuit.paste_payload(&payload, 32., 32.);
+            self.selected = new_ids.into_iter().collect();
+            self.mark_dirty();
+            self.status = format!("Duplicated {} component(s)", payload.components.len()).into();
+            self.settle_now(cx);
+        } else {
+            self.duplicate_selected_shapes(cx);
         }
-        self.push_undo();
-        let new_ids = self.circuit.paste_payload(&payload, 32., 32.);
-        self.selected = new_ids.into_iter().collect();
-        self.mark_dirty();
-        self.status = format!("Duplicated {} component(s)", payload.components.len()).into();
-        self.settle_now(cx);
     }
 
     /// Import an embedded sample pack into the user's projects folder and open
@@ -4458,12 +5657,15 @@ impl LogixApp {
         let Some(c) = self.to_canvas(window_pos) else {
             return;
         };
-        // Pick the most specific target: component body, then wire, then canvas.
-        // (Right-clicking a pin opens its component's menu.)
+        // Pick the most specific target: component body, then wire, then
+        // annotation shape, then canvas. (Right-clicking a pin opens its
+        // component's menu.)
         let target = if let Some(id) = self.comp_at(c) {
             CtxTarget::Component(id)
         } else if let Some(ix) = self.find_wire_at(c) {
             CtxTarget::Wire(ix)
+        } else if let Some(id) = self.find_shape_at(c) {
+            CtxTarget::Shape(id)
         } else {
             CtxTarget::Canvas
         };
@@ -4576,6 +5778,25 @@ impl LogixApp {
                 ]
             }
             CtxTarget::Wire(_) => vec![("Delete Wire".into(), true, Self::delete_wire_ctx as CtxAction)],
+            CtxTarget::Shape(id) => {
+                let is_text = self.circuit.doc.shape(id).map_or(false, |s| matches!(s.kind, ShapeKind::Text { .. }));
+                let locked = self.circuit.doc.shape(id).map_or(false, |s| s.locked);
+                vec![
+                    ("Bring to Front".into(), true, Self::shape_front_ctx as CtxAction),
+                    ("Send to Back".into(), true, Self::shape_back_ctx as CtxAction),
+                    ("Rotate 90°".into(), true, Self::shape_rotate_ctx as CtxAction),
+                    ("Flip Horizontal".into(), true, Self::shape_flip_h_ctx as CtxAction),
+                    ("Flip Vertical".into(), true, Self::shape_flip_v_ctx as CtxAction),
+                    ("Edit Text…".into(), is_text, Self::shape_edit_text_ctx as CtxAction),
+                    ("Thicker Stroke".into(), true, Self::shape_stroke_w_ctx as CtxAction),
+                    ("Toggle Dash".into(), true, Self::shape_dash_ctx as CtxAction),
+                    ("More Transparent".into(), true, Self::shape_opacity_ctx as CtxAction),
+                    ("Place Behind Circuit".into(), true, Self::shape_behind_ctx as CtxAction),
+                    (if locked { "Unlock".into() } else { "Lock".into() }, true, Self::shape_lock_ctx as CtxAction),
+                    ("Duplicate".into(), true, Self::shape_duplicate_ctx as CtxAction),
+                    ("Delete".into(), true, Self::shape_delete_ctx as CtxAction),
+                ]
+            }
         }
     }
 
@@ -4662,6 +5883,105 @@ impl LogixApp {
                 this.status = "Wire removed".into();
             }
         }
+        cx.notify();
+    }
+
+    // Shape context-menu shims: select the target, then run the shared op.
+    fn ctx_shape_id(this: &LogixApp) -> Option<ShapeId> {
+        match this.context_menu_target() {
+            CtxTarget::Shape(id) => Some(id),
+            _ => None,
+        }
+    }
+    fn shape_front_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.z_order_selection(true, cx);
+        }
+    }
+    fn shape_back_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.z_order_selection(false, cx);
+        }
+    }
+    fn shape_rotate_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.transform_selection(DocLayer::rotate_90, cx);
+        }
+    }
+    fn shape_flip_h_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.transform_selection(DocLayer::flip_h, cx);
+        }
+    }
+    fn shape_flip_v_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.transform_selection(DocLayer::flip_v, cx);
+        }
+    }
+    fn shape_stroke_w_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.cycle_stroke_w(cx);
+        }
+    }
+    fn shape_dash_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.toggle_dash(cx);
+        }
+    }
+    fn shape_opacity_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.cycle_opacity(cx);
+        }
+    }
+    fn shape_behind_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.toggle_behind(cx);
+        }
+    }
+    fn shape_lock_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.toggle_lock(cx);
+        }
+    }
+    fn shape_duplicate_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.duplicate_selected_shapes(cx);
+        }
+    }
+    fn shape_delete_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        if let Some(id) = Self::ctx_shape_id(this) {
+            this.selected_shapes = HashSet::from([id]);
+            this.delete_selected_shapes(cx);
+        }
+    }
+    fn shape_edit_text_ctx(this: &mut LogixApp, cx: &mut Context<LogixApp>) {
+        let Some(id) = Self::ctx_shape_id(this) else { return };
+        let text = this
+            .circuit
+            .doc
+            .shape(id)
+            .and_then(|s| match &s.kind {
+                ShapeKind::Text { text, .. } => Some(text.clone()),
+                _ => None,
+            })
+            .unwrap_or_default();
+        this.prompt = Some(TextPrompt {
+            title: "Edit Text".into(),
+            label: "TEXT".into(),
+            value: text,
+            action: PromptAction::ShapeTextReplace { id },
+        });
         cx.notify();
     }
 
@@ -5634,6 +6954,33 @@ impl LogixApp {
                 }
                 cx.notify();
             }
+            PromptAction::ShapeText { at } => {
+                self.add_text_shape(at, &prompt.value, cx);
+            }
+            PromptAction::ShapeTextReplace { id } => {
+                let text = prompt.value.trim().to_string();
+                if self.circuit.doc.shape(id).is_some() {
+                    if text.is_empty() {
+                        // Empty text deletes the shape.
+                        self.push_undo();
+                        self.circuit.doc.remove(id);
+                        self.selected_shapes.remove(&id);
+                        self.status = "Text removed".into();
+                    } else {
+                        self.push_undo();
+                        if let Some(s) = self.circuit.doc.shape_mut(id) {
+                            if let ShapeKind::Text { text: t, .. } = &mut s.kind {
+                                *t = text.clone();
+                            }
+                        }
+                        self.status = "Text updated".into();
+                    }
+                    self.mark_dirty();
+                } else {
+                    self.status = "That shape no longer exists".into();
+                }
+                cx.notify();
+            }
         }
     }
 
@@ -5822,6 +7169,16 @@ impl LogixApp {
                 this.do_clear(cx);
             }))
             .child(div().w_2())
+            .when(self.tool != Tool::Select && !self.is_home(), |bar| {
+                bar.child(self.tool_button(
+                    "btn-tool-exit",
+                    self.tool.label(),
+                    ButtonStyle::Primary,
+                    cx,
+                    |this, cx| this.set_tool(Tool::Select, cx),
+                ))
+            })
+            .child(div().w_2())
             .when(!self.selected.is_empty() && !self.is_home(), |bar| {
                 bar.child(self.tool_button("btn-convert", "CONVERT TO IC", ButtonStyle::Primary, cx, |this, cx| {
                     this.open_convert_dialog(cx);
@@ -5850,6 +7207,7 @@ impl LogixApp {
             ("rail-explorer", "FILES", RailTab::Explorer),
             ("rail-parts", "PARTS", RailTab::Components),
             ("rail-ics", "ICS", RailTab::Ics),
+            ("rail-doc", "DOC", RailTab::Doc),
         ] {
             let active = self.rail == tab;
             icons = icons.child(
@@ -5895,6 +7253,7 @@ impl LogixApp {
                 RailTab::Explorer => self.render_explorer(cx),
                 RailTab::Components => self.render_parts(cx),
                 RailTab::Ics => self.render_ic_browser(cx),
+                RailTab::Doc => self.render_doc_tools(cx),
             };
             rail = rail.child(panel);
         }
@@ -6233,6 +7592,106 @@ impl LogixApp {
                 .text_color(alpha(col(DIM), 0.55))
                 .px_1(),
         );
+        panel.into_any_element()
+    }
+
+    /// One clickable row in the DOC rail.
+    fn doc_row(
+        &self,
+        id: &'static str,
+        label: String,
+        active: bool,
+        cx: &mut Context<LogixApp>,
+        on_click: impl Fn(&mut LogixApp, &mut Context<LogixApp>) + 'static,
+    ) -> Stateful<Div> {
+        div()
+            .id(id)
+            .flex()
+            .items_center()
+            .gap_2()
+            .px_2()
+            .py_1()
+            .rounded_sm()
+            .cursor_pointer()
+            .text_size(px(12.))
+            .text_color(col(if active { ACCENT } else { TEXT }))
+            .bg(if active { alpha(col(ACCENT), 0.14) } else { alpha(col(0xffffff), 0.0) })
+            .hover(|s| s.bg(alpha(col(0xffffff), 0.07)))
+            .child(label)
+            .on_click(cx.listener(move |this, _, _, cx| on_click(this, cx)))
+    }
+
+    /// DOCUMENT rail: drawing tools, image/SVG import, annotations + grid.
+    fn render_doc_tools(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let visible = !self.is_home() && self.circuit.doc.visible;
+        let grid = self.grid();
+        let mut panel = div()
+            .id("rail-doc")
+            .w(px(RAIL_W))
+            .h_full()
+            .flex_shrink()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .p_2()
+            .overflow_y_scroll()
+            .child(
+                div()
+                    .child("DOCUMENT")
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(alpha(col(DIM), 0.9))
+                    .px_1(),
+            );
+        panel = panel
+            .child(self.doc_row("doc-pen", "✏ Pencil (P)".into(), self.tool == Tool::Pencil, cx, |this, cx| this.set_tool(Tool::Pencil, cx)))
+            .child(self.doc_row("doc-text", "T Text (X)".into(), self.tool == Tool::Text, cx, |this, cx| this.set_tool(Tool::Text, cx)))
+            .child(self.doc_row("doc-rect", "▭ Rectangle (R)".into(), self.tool == Tool::Rect, cx, |this, cx| this.set_tool(Tool::Rect, cx)))
+            .child(self.doc_row("doc-ellipse", "◯ Ellipse (O)".into(), self.tool == Tool::Ellipse, cx, |this, cx| this.set_tool(Tool::Ellipse, cx)))
+            .child(self.doc_row("doc-tri", "△ Triangle".into(), self.tool == Tool::Triangle, cx, |this, cx| this.set_tool(Tool::Triangle, cx)))
+            .child(self.doc_row("doc-poly", "⬠ Polygon (G)".into(), self.tool == Tool::Polygon, cx, |this, cx| this.set_tool(Tool::Polygon, cx)))
+            .child(self.doc_row("doc-image", "🖼 Add Image… (Ctrl+I)".into(), false, cx, |this, cx| this.pick_import_image(cx)))
+            .child(self.doc_row("doc-svg", "⧉ Add SVG… (Ctrl+G)".into(), false, cx, |this, cx| this.pick_import_svg(cx)))
+            .child(
+                div()
+                    .child("DRAWING — Esc returns to Select; double-click closes a polygon; right-click cancels")
+                    .text_size(px(9.))
+                    .text_color(alpha(col(DIM), 0.55))
+                    .px_1(),
+            );
+
+        // Grid properties (per document; Home edits the default).
+        let mut block = div().flex().flex_col().gap_1();
+        block = block.child(
+            div()
+                .child("GRID")
+                .text_size(px(10.))
+                .font_weight(FontWeight::BOLD)
+                .text_color(alpha(col(DIM), 0.9))
+                .px_1(),
+        );
+        block = block.child(self.doc_row("doc-grid", format!("{} Grid", if grid.show { "✓" } else { " " }), false, cx, |this, cx| this.toggle_grid(cx)));
+        block = block.child(self.doc_row("doc-grid-style", format!("   Style: {}", grid_style_name(grid.style)), false, cx, |this, cx| this.cycle_grid_style(cx)));
+        block = block.child(self.doc_row("doc-grid-pitch", format!("   Pitch: {}", grid.pitch), false, cx, |this, cx| this.cycle_grid_pitch(cx)));
+        block = block.child(self.doc_row("doc-grid-sub", format!("   Major every: {}", grid.subdivisions), false, cx, |this, cx| this.cycle_grid_subdiv(cx)));
+        block = block.child(self.doc_row("doc-grid-axes", format!("{} Origin axes", if grid.axes { "✓" } else { " " }), false, cx, |this, cx| this.toggle_axes(cx)));
+        panel = panel.child(block);
+
+        if !self.is_home() {
+            let shape_n = self.circuit.doc.shapes.len();
+            panel = panel
+                .child(
+                    div()
+                        .child("ANNOTATIONS")
+                        .text_size(px(10.))
+                        .font_weight(FontWeight::BOLD)
+                        .text_color(alpha(col(DIM), 0.9))
+                        .px_1(),
+                )
+                .child(self.doc_row("doc-vis", format!("{} Show annotations ({})", if visible { "✓" } else { " " }, shape_n), false, cx, |this, cx| {
+                    this.toggle_annotations(cx);
+                }));
+        }
         panel.into_any_element()
     }
 
@@ -6960,6 +8419,204 @@ impl LogixApp {
         out
     }
 
+    /// Positioned non-interactive divs for text and image shapes (they need
+    /// the element tree — the low-level paint API can't draw text, and images
+    /// need gpui's decoder/cache).
+    fn render_doc_divs(&mut self, _cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let pan = self.pan;
+        let zoom = self.zoom;
+        let mut out = Vec::new();
+        for s in self.shapes_sorted() {
+            match &s.kind {
+                ShapeKind::Text { x, y, text, size } => {
+                    let color = s.style.fill.or(s.style.stroke).unwrap_or(TEXT);
+                    out.push(
+                        div()
+                            .absolute()
+                            .left(px(f32::from(pan.x) + x * zoom))
+                            .top(px(f32::from(pan.y) + y * zoom))
+                            .child(text.clone())
+                            .text_size(px(size.max(4.) * zoom))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(alpha(col(color), s.style.opacity))
+                            .into_any_element(),
+                    );
+                }
+                ShapeKind::Image { x, y, w, h, asset } => {
+                    let image = match self.doc_img_cache.get(&s.id) {
+                        Some(img) => img.clone(),
+                        None => {
+                            let fmt = match asset.fmt.as_str() {
+                                "jpg" | "jpeg" => ImageFormat::Jpeg,
+                                "webp" => ImageFormat::Webp,
+                                "gif" => ImageFormat::Gif,
+                                "bmp" => ImageFormat::Bmp,
+                                _ => ImageFormat::Png,
+                            };
+                            let img = Arc::new(Image::from_bytes(fmt, asset.data.clone()));
+                            self.doc_img_cache.insert(s.id, img.clone());
+                            img
+                        }
+                    };
+                    out.push(
+                        div()
+                            .absolute()
+                            .left(px(f32::from(pan.x) + x * zoom))
+                            .top(px(f32::from(pan.y) + y * zoom))
+                            .w(px((w * zoom).max(1.)))
+                            .h(px((h * zoom).max(1.)))
+                            .opacity(s.style.opacity)
+                            .child(img(image).size_full())
+                            .into_any_element(),
+                    );
+                }
+                _ => {}
+            }
+        }
+        out
+    }
+
+    /// Floating style panel for the current shape selection (fill/stroke
+    /// swatches, opacity, dash, z-order, transforms). Passive UI: shown
+    /// whenever shapes are selected.
+    fn render_style_panel(&mut self, cx: &mut Context<Self>) -> Option<AnyElement> {
+        if self.is_home() || self.selected_shapes.is_empty() {
+            return None;
+        }
+        // Reflect the first selected shape's current style.
+        let id = *self.selected_shapes.iter().next()?;
+        let s = self.circuit.doc.shape(id)?;
+        let st = s.style;
+        let behind = s.behind;
+        let is_text = matches!(s.kind, ShapeKind::Text { .. });
+        let st_snapshot = st;
+
+        let swatch_row = |prefix: &'static str,
+                          color_target: ColorTarget,
+                          cx: &mut Context<LogixApp>|
+         -> Stateful<Div> {
+            let mut row = div().id((prefix, 0usize)).flex().flex_wrap().gap_1();
+            for (i, c) in [None]
+                .into_iter()
+                .chain(SHAPE_COLORS.map(Some))
+                .enumerate()
+            {
+                let highlight = c.is_some()
+                    && match color_target {
+                        ColorTarget::Fill => st_snapshot.fill == c,
+                        ColorTarget::Stroke => st_snapshot.stroke == c,
+                    };
+                row = row.child(
+                    div()
+                        .id(("sw", i))
+                        .size(px(18.))
+                        .rounded_sm()
+                        .border_1()
+                        .border_color(col(if highlight { ACCENT } else { BORDER }))
+                        .when(highlight, |el| el.border_2())
+                        .cursor_pointer()
+                        .when_some(c, |el, c| el.bg(col(c)))
+                        .when(c.is_none(), |el| {
+                            el.child(
+                                div()
+                                    .flex()
+                                    .justify_center()
+                                    .child("∅")
+                                    .text_size(px(10.))
+                                    .text_color(col(DIM)),
+                            )
+                        })
+                        .on_click(cx.listener(move |this, _, _, cx| match color_target {
+                            ColorTarget::Fill => this.apply_fill(c, cx),
+                            ColorTarget::Stroke => this.apply_stroke(c, cx),
+                        })),
+                );
+            }
+            row
+        };
+
+        let panel = div()
+            .id("style-panel")
+            .absolute()
+            .right_4()
+            .bottom_4()
+            .w(px(256.))
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .bg(col(PANEL_2))
+            .border_1()
+            .border_color(col(BORDER))
+            .shadow_xl()
+            .on_mouse_down(MouseButton::Left, cx.listener(|_, _, _, cx| {
+                // Swallow clicks so they don't reach the canvas underneath.
+                cx.stop_propagation();
+            }))
+            .child(
+                div()
+                    .child(format!(
+                        "SHAPE STYLE — {} selected",
+                        self.selected_shapes.len()
+                    ))
+                    .text_size(px(10.))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(alpha(col(DIM), 0.9)),
+            )
+            .child(
+                div()
+                    .child(if is_text { "TEXT COLOR" } else { "FILL" })
+                    .text_size(px(9.))
+                    .text_color(col(DIM)),
+            )
+            .child(swatch_row("fill", ColorTarget::Fill, cx))
+            .child(
+                div()
+                    .child("STROKE")
+                    .text_size(px(9.))
+                    .text_color(col(DIM)),
+            )
+            .child(swatch_row("stroke", ColorTarget::Stroke, cx))
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(self.tool_button("sp-width", "STROKE ×2", ButtonStyle::Default, cx, |this, cx| {
+                        this.cycle_stroke_w(cx);
+                    }))
+                    .child(self.tool_button("sp-dash", if st.dash == Dash::Dashed { "SOLID" } else { "DASH" }, ButtonStyle::Default, cx, |this, cx| {
+                        this.toggle_dash(cx);
+                    }))
+                    .child(self.tool_button("sp-opacity", "OPACITY", ButtonStyle::Default, cx, |this, cx| {
+                        this.cycle_opacity(cx);
+                    })),
+            )
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(self.tool_button("sp-front", "FRONT", ButtonStyle::Default, cx, |this, cx| {
+                        this.z_order_selection(true, cx);
+                    }))
+                    .child(self.tool_button("sp-back", "BACK", ButtonStyle::Default, cx, |this, cx| {
+                        this.z_order_selection(false, cx);
+                    }))
+                    .child(self.tool_button("sp-flip", "FLIP H", ButtonStyle::Default, cx, |this, cx| {
+                        this.transform_selection(DocLayer::flip_h, cx);
+                    }))
+                    .child(self.tool_button("sp-rotate", "ROT 90°", ButtonStyle::Default, cx, |this, cx| {
+                        this.transform_selection(DocLayer::rotate_90, cx);
+                    }))
+                    .child(self.tool_button("sp-behind", if behind { "OVER" } else { "UNDER" }, ButtonStyle::Default, cx, |this, cx| {
+                        this.toggle_behind(cx);
+                    })),
+            );
+        Some(panel.into_any_element())
+    }
+
     fn render_status_bar(&mut self, _cx: &mut Context<Self>) -> Div {
         div()
             .h(px(STATUS_H))
@@ -6980,11 +8637,12 @@ impl LogixApp {
             .child(
                 div()
                     .child(format!(
-                        "{}  ·  {} components  ·  {} wires  ·  {} selected  ·  zoom {}%",
+                        "{}  ·  {} components  ·  {} wires  ·  {} shapes  ·  {} selected  ·  zoom {}%",
                         if self.running { "RUNNING" } else { "PAUSED" },
                         self.circuit.components.len(),
                         self.circuit.wires.len(),
-                        self.selected.len(),
+                        self.circuit.doc.shapes.len(),
+                        self.selected.len() + self.selected_shapes.len(),
                         (self.zoom * 100.) as i32
                     ))
                     .text_size(px(11.))
@@ -6992,7 +8650,7 @@ impl LogixApp {
             )
             .child(
                 div()
-                    .child("click INPUT to toggle · drag pin → pin to wire · drag gates to move · left-drag selects · right-drag pans · right-click = menu · C converts selection · space = run/pause · del = remove")
+                    .child(self.tool.hint())
                     .text_size(px(10.))
                     .text_color(alpha(col(DIM), 0.45)),
             )
@@ -7022,40 +8680,147 @@ fn render_pin(
         .on_mouse_down(
             MouseButton::Left,
             cx.listener(move |this, ev: &MouseDownEvent, _, cx| {
-                this.pin_clicked(pref, ev.position, cx);
-                cx.stop_propagation();
+                // Drawing tools let the click through to the canvas.
+                if this.tool == Tool::Select && this.place_asset.is_none() {
+                    this.pin_clicked(pref, ev.position, cx);
+                    cx.stop_propagation();
+                }
             }),
         )
 }
 
-fn paint_grid_lines(window: &mut gpui::Window, bounds: Bounds<Pixels>, pan: Point<Pixels>, zoom: f32) {
-    let step_screen = (40. * zoom).max(40.);
+/// Screen-space spacing below which a grid class is hidden (LOD rule).
+const GRID_MIN_SPACING: f32 = 8.;
+/// Screen-space spacing below which the dot mode switches off (dots cost one
+/// quad per cell — never draw a dot field finer than this).
+const GRID_MIN_DOT_SPACING: f32 = 14.;
+/// Hard budget on painted grid quads; widens the drawn pitch beyond it.
+const GRID_MAX_QUADS: usize = 600;
+
+/// Which grid classes to paint at the current zoom. Pure — tested.
+fn grid_layers(pitch: f32, subdivisions: u32, zoom: f32) -> (bool, bool, bool) {
+    // (minor, major, dots)
+    let minor_screen = pitch * zoom;
+    let major_screen = pitch * subdivisions.max(1) as f32 * zoom;
+    let minor = minor_screen >= GRID_MIN_SPACING;
+    let major = major_screen >= GRID_MIN_SPACING && subdivisions.max(1) > 1;
+    let dots = minor_screen >= GRID_MIN_DOT_SPACING;
+    (minor, major, dots)
+}
+
+fn paint_grid(window: &mut gpui::Window, bounds: Bounds<Pixels>, pan: Point<Pixels>, zoom: f32, grid: GridProps) {
     let x0 = f32::from(bounds.origin.x);
     let y0 = f32::from(bounds.origin.y);
+    let w = f32::from(bounds.size.width);
+    let h = f32::from(bounds.size.height);
     let px_x0 = f32::from(pan.x);
     let px_y0 = f32::from(pan.y);
-    let m0x = ((0. - px_x0) / step_screen).floor() as i32;
-    let m1x = ((f32::from(bounds.size.width) - px_x0) / step_screen).ceil() as i32;
-    let m0y = ((0. - px_y0) / step_screen).floor() as i32;
-    let m1y = ((f32::from(bounds.size.height) - px_y0) / step_screen).ceil() as i32;
-    for m in m0x..=m1x {
-        let x = px(x0 + m as f32 * step_screen);
-        window.paint_quad(fill(
-            Bounds {
-                origin: point(x, bounds.origin.y),
-                size: size(px(1.), bounds.size.height),
-            },
-            alpha(col(0xffffff), 0.035),
-        ));
+
+    let paint_lines = |window: &mut gpui::Window, step_canvas: f32, a: f32, thick: f32| {
+        let step_screen = (step_canvas * zoom).max(step_canvas.max(1.));
+        let m0x = ((0. - px_x0) / step_screen).floor() as i32;
+        let m1x = ((w - px_x0) / step_screen).ceil() as i32;
+        let m0y = ((0. - px_y0) / step_screen).floor() as i32;
+        let m1y = ((h - px_y0) / step_screen).ceil() as i32;
+        for m in m0x..=m1x {
+            let x = px(x0 + m as f32 * step_screen);
+            window.paint_quad(fill(
+                Bounds { origin: point(x, bounds.origin.y), size: size(px(thick), bounds.size.height) },
+                alpha(col(0xffffff), a),
+            ));
+        }
+        for m in m0y..=m1y {
+            let y = px(y0 + m as f32 * step_screen);
+            window.paint_quad(fill(
+                Bounds { origin: point(bounds.origin.x, y), size: size(bounds.size.width, px(thick)) },
+                alpha(col(0xffffff), a),
+            ));
+        }
+    };
+    let paint_dots = |window: &mut gpui::Window, step_canvas: f32, a: f32, dot: f32| {
+        let step_screen = (step_canvas * zoom).max(step_canvas.max(1.));
+        let m0x = ((0. - px_x0) / step_screen).floor() as i32;
+        let m1x = ((w - px_x0) / step_screen).ceil() as i32;
+        let m0y = ((0. - px_y0) / step_screen).floor() as i32;
+        let m1y = ((h - px_y0) / step_screen).ceil() as i32;
+        // Budget guard: widen the pitch rather than paint an unbounded field.
+        let count = (m1x - m0x + 1).max(0) as usize * (m1y - m0y + 1).max(0) as usize;
+        let step_screen = if count > GRID_MAX_QUADS {
+            step_screen * ((count as f32 / GRID_MAX_QUADS as f32).sqrt().ceil())
+        } else {
+            step_screen
+        };
+        let step_screen = step_screen.max(GRID_MIN_DOT_SPACING);
+        let m0x = ((0. - px_x0) / step_screen).floor() as i32;
+        let m1x = ((w - px_x0) / step_screen).ceil() as i32;
+        let m0y = ((0. - px_y0) / step_screen).floor() as i32;
+        let m1y = ((h - px_y0) / step_screen).ceil() as i32;
+        for mx in m0x..=m1x {
+            for my in m0y..=m1y {
+                let x = px(x0 + mx as f32 * step_screen);
+                let y = px(y0 + my as f32 * step_screen);
+                window.paint_quad(fill(
+                    Bounds { origin: point(x, y), size: size(px(dot), px(dot)) },
+                    alpha(col(0xffffff), a),
+                ));
+            }
+        }
+    };
+
+    let (minor_on, major_on, dots_ok) = grid_layers(grid.pitch, grid.subdivisions, zoom);
+    let major_pitch = grid.major_pitch();
+    let draw_minor = match grid.style {
+        GridStyle::Lines => minor_on,
+        GridStyle::Dots => minor_on && dots_ok,
+        GridStyle::Mixed => minor_on && dots_ok,
+    };
+    match grid.style {
+        GridStyle::Lines => {
+            if draw_minor {
+                paint_lines(window, grid.pitch, 0.035, 1.);
+            }
+            if major_on {
+                paint_lines(window, major_pitch, 0.07, 1.);
+            }
+        }
+        GridStyle::Dots => {
+            if draw_minor {
+                paint_dots(window, grid.pitch, 0.13, 1.6);
+            }
+            if major_on && major_pitch * zoom >= GRID_MIN_DOT_SPACING {
+                paint_dots(window, major_pitch, 0.25, 2.4);
+            }
+        }
+        GridStyle::Mixed => {
+            if draw_minor {
+                paint_dots(window, grid.pitch, 0.10, 1.6);
+            }
+            if major_on {
+                paint_lines(window, major_pitch, 0.07, 1.);
+            }
+        }
     }
-    for m in m0y..=m1y {
-        let y = px(y0 + m as f32 * step_screen);
+
+    // Origin axes (EasyEDA-style red crosshair at 0,0).
+    if grid.axes {
+        let ox = px(x0 + px_x0);
+        let oy = px(y0 + px_y0);
+        window.paint_quad(fill(
+            Bounds { origin: point(ox, bounds.origin.y), size: size(px(1.), bounds.size.height) },
+            alpha(col(0xf85149), 0.22),
+        ));
+        window.paint_quad(fill(
+            Bounds { origin: point(bounds.origin.x, oy), size: size(bounds.size.width, px(1.)) },
+            alpha(col(0xf85149), 0.22),
+        ));
+        // Origin marker.
+        let m = 7.;
         window.paint_quad(fill(
             Bounds {
-                origin: point(bounds.origin.x, y),
-                size: size(bounds.size.width, px(1.)),
+                origin: point(ox - px(m / 2.), oy - px(m / 2.)),
+                size: size(px(m), px(m)),
             },
-            alpha(col(0xffffff), 0.035),
+            alpha(col(0xf85149), 0.75),
         ));
     }
 }
@@ -7067,12 +8832,12 @@ fn paint_scene(
     zoom: f32,
     wires: Vec<WireGeom>,
     pending: Option<(Point<Pixels>, Point<Pixels>)>,
-    show_grid: bool,
+    grid: GridProps,
+    shapes_bg: Vec<Shape>,
 ) {
-    // Grid lines (window coordinates). Step adapts so lines stay >=40px
-    // apart on screen — keeps quad counts low at extreme zoom-out.
-    if show_grid {
-        paint_grid_lines(window, bounds, pan, zoom);
+    // Document grid (window coordinates).
+    if grid.show {
+        paint_grid(window, bounds, pan, zoom, grid);
     }
     let x0 = f32::from(bounds.origin.x);
     let y0 = f32::from(bounds.origin.y);
@@ -7085,12 +8850,17 @@ fn paint_scene(
         )
     };
 
-    // Wires as S-curves (culled when fully offscreen)
+    // Annotation shapes that sit under the circuit (z order).
     let cull_m = 80.;
     let lo_x = x0 - cull_m;
     let hi_x = x0 + f32::from(bounds.size.width) + cull_m;
     let lo_y = y0 - cull_m;
     let hi_y = y0 + f32::from(bounds.size.height) + cull_m;
+    for s in &shapes_bg {
+        paint_shape(window, s, &win, zoom, (lo_x, lo_y, hi_x, hi_y));
+    }
+
+    // Wires as S-curves (culled when fully offscreen)
     for w in wires {
         let raw_a = win(w.p0);
         let raw_b = win(w.p1);
@@ -7143,6 +8913,417 @@ fn paint_scene(
             },
             col(ACCENT),
         ));
+    }
+}
+
+/// Paint one annotation shape with the low-level path API. Text and image
+/// shapes are rendered as divs (see `render_doc_divs`) and skipped here.
+fn paint_shape(
+    window: &mut gpui::Window,
+    s: &Shape,
+    win: &dyn Fn(Point<Pixels>) -> Point<Pixels>,
+    zoom: f32,
+    cull: (f32, f32, f32, f32),
+) {
+    if matches!(s.kind, ShapeKind::Text { .. } | ShapeKind::Image { .. }) {
+        return;
+    }
+    let (x0, y0, x1, y1) = shape_bbox(&s.kind);
+    let a = win(point(px(x0), px(y0)));
+    let b = win(point(px(x1), px(y1)));
+    let bx0 = f32::from(a.x).min(f32::from(b.x));
+    let by0 = f32::from(a.y).min(f32::from(b.y));
+    let bx1 = f32::from(a.x).max(f32::from(b.x));
+    let by1 = f32::from(a.y).max(f32::from(b.y));
+    if bx1 < cull.0 || bx0 > cull.2 || by1 < cull.1 || by0 > cull.3 {
+        return;
+    }
+    let st = &s.style;
+    let opacity = st.opacity.clamp(0.02, 1.);
+    let stroke_col = st.stroke.map(|c| alpha(col(c), opacity));
+    let fill_col = st.fill.map(|c| alpha(col(c), opacity));
+    let stroke_w = px((st.stroke_w * zoom).max(1.));
+
+    let build = |window: &mut gpui::Window, body: &dyn Fn(&mut PathBuilder), fill_col: Option<gpui::Hsla>, stroke_col: Option<gpui::Hsla>| {
+        for (path_col, stroked) in [(fill_col, false), (stroke_col, true)] {
+            let Some(path_col) = path_col else { continue };
+            let mut pb = if stroked { PathBuilder::stroke(stroke_w) } else { PathBuilder::fill() };
+            if st.dash == Dash::Dashed && stroked {
+                pb = pb.dash_array(&[px(6. * zoom.max(0.25)), px(4. * zoom.max(0.25))]);
+            }
+            body(&mut pb);
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, path_col);
+            }
+        }
+    };
+
+    match &s.kind {
+        ShapeKind::Rect { x, y, w, h } => {
+            let p = |dx: f32, dy: f32| win(point(px(x + dx), px(y + dy)));
+            build(
+                window,
+                &|pb| {
+                    pb.move_to(p(0., 0.));
+                    pb.line_to(p(*w, 0.));
+                    pb.line_to(p(*w, *h));
+                    pb.line_to(p(0., *h));
+                    pb.close();
+                },
+                fill_col,
+                stroke_col,
+            );
+        }
+        ShapeKind::Ellipse { cx, cy, rx, ry } => {
+            let k = 0.55228475;
+            let rx = rx.max(1.) * zoom;
+            let ry = ry.max(1.) * zoom;
+            let c = win(point(px(*cx), px(*cy)));
+            let fx = f32::from(c.x);
+            let fy = f32::from(c.y);
+            let p = |dx: f32, dy: f32| point(px(fx + dx * rx), px(fy + dy * ry));
+            build(
+                window,
+                &|pb| {
+                    pb.move_to(p(1., 0.));
+                    pb.cubic_bezier_to(p(0., 1.), p(1., k), p(k, 1.));
+                    pb.cubic_bezier_to(p(-1., 0.), p(-k, 1.), p(-1., k));
+                    pb.cubic_bezier_to(p(0., -1.), p(-1., -k), p(-k, -1.));
+                    pb.cubic_bezier_to(p(1., 0.), p(k, -1.), p(1., -k));
+                    pb.close();
+                },
+                fill_col,
+                stroke_col,
+            );
+        }
+        ShapeKind::Polygon { points } => {
+            build(
+                window,
+                &|pb| {
+                    for (i, (x, y)) in points.iter().enumerate() {
+                        let p = win(point(px(*x), px(*y)));
+                        if i == 0 {
+                            pb.move_to(p);
+                        } else {
+                            pb.line_to(p);
+                        }
+                    }
+                    pb.close();
+                },
+                fill_col,
+                stroke_col,
+            );
+        }
+        ShapeKind::Freehand { points } => {
+            let Some(stroke_col) = stroke_col else { return };
+            if points.len() < 2 {
+                return;
+            }
+            let mut pb = PathBuilder::stroke(stroke_w);
+            for (i, (x, y)) in points.iter().enumerate() {
+                let p = win(point(px(*x), px(*y)));
+                if i == 0 {
+                    pb.move_to(p);
+                } else {
+                    pb.line_to(p);
+                }
+            }
+            if let Ok(path) = pb.build() {
+                window.paint_path(path, stroke_col);
+            }
+        }
+        ShapeKind::Text { .. } | ShapeKind::Image { .. } => {}
+    }
+}
+
+/// Foreground document painting: above-components shapes, live draft
+/// preview, image placement preview, and selection outlines/handles.
+fn paint_doc_fg(
+    window: &mut gpui::Window,
+    bounds: Bounds<Pixels>,
+    pan: Point<Pixels>,
+    zoom: f32,
+    shapes_fg: Vec<Shape>,
+    sel_shapes: Vec<Shape>,
+    draft: Option<Shape>,
+    place_preview: Option<Shape>,
+) {
+    let x0 = f32::from(bounds.origin.x);
+    let y0 = f32::from(bounds.origin.y);
+    let win = |p: Point<Pixels>| {
+        point(
+            px(f32::from(p.x) * zoom + f32::from(pan.x) + x0),
+            px(f32::from(p.y) * zoom + f32::from(pan.y) + y0),
+        )
+    };
+    let cull_m = 80.;
+    let cull = (
+        x0 - cull_m,
+        y0 - cull_m,
+        x0 + f32::from(bounds.size.width) + cull_m,
+        y0 + f32::from(bounds.size.height) + cull_m,
+    );
+    for s in &shapes_fg {
+        paint_shape(window, s, &win, zoom, cull);
+    }
+    if let Some(d) = &draft {
+        paint_shape(window, d, &win, zoom, cull);
+        // Polygon vertex dots while drawing.
+        if let ShapeKind::Polygon { points } = &d.kind {
+            for (x, y) in points {
+                paint_handle_dot(window, win(point(px(*x), px(*y))), zoom, col(ACCENT));
+            }
+        }
+    }
+    if let Some(p) = &place_preview {
+        paint_shape(window, p, &win, zoom, cull);
+        if let ShapeKind::Image { x, y, w, h, .. } = &p.kind {
+            let a = win(point(px(*x), px(*y)));
+            let b = win(point(px(*x + *w), px(*y + *h)));
+            paint_selection_box(window, a, b);
+        }
+    }
+    // Selection outlines + editing handles.
+    for s in &sel_shapes {
+        let (x0, y0, x1, y1) = shape_bbox(&s.kind);
+        let a = win(point(px(x0), px(y0)));
+        let b = win(point(px(x1), px(y1)));
+        paint_selection_box(window, a, b);
+        let single = sel_shapes.len() == 1;
+        if !single || s.locked {
+            continue;
+        }
+        match &s.kind {
+            ShapeKind::Rect { .. } | ShapeKind::Ellipse { .. } | ShapeKind::Image { .. } => {
+                for (fx, fy) in HANDLES {
+                    let hx = f32::from(a.x) + fx * (f32::from(b.x) - f32::from(a.x));
+                    let hy = f32::from(a.y) + fy * (f32::from(b.y) - f32::from(a.y));
+                    paint_handle_box(window, point(px(hx), px(hy)));
+                }
+            }
+            ShapeKind::Polygon { points } | ShapeKind::Freehand { points } => {
+                for (x, y) in points {
+                    paint_handle_dot(window, win(point(px(*x), px(*y))), zoom, col(0xffffff));
+                }
+            }
+            ShapeKind::Text { x, y, .. } => {
+                paint_handle_dot(window, win(point(px(*x), px(*y))), zoom, col(0xffffff));
+            }
+        }
+    }
+}
+
+/// Dashed accent rectangle around a selection bbox (window coords).
+fn paint_selection_box(window: &mut gpui::Window, a: Point<Pixels>, b: Point<Pixels>) {
+    let pad = 4.;
+    let (lx, rx) = (f32::from(a.x).min(f32::from(b.x)) - pad, f32::from(a.x).max(f32::from(b.x)) + pad);
+    let (ty, by) = (f32::from(a.y).min(f32::from(b.y)) - pad, f32::from(a.y).max(f32::from(b.y)) + pad);
+    let mut pb = PathBuilder::stroke(px(1.2));
+    pb = pb.dash_array(&[px(5.), px(4.)]);
+    pb.move_to(point(px(lx), px(ty)));
+    pb.line_to(point(px(rx), px(ty)));
+    pb.line_to(point(px(rx), px(by)));
+    pb.line_to(point(px(lx), px(by)));
+    pb.close();
+    if let Ok(path) = pb.build() {
+        window.paint_path(path, alpha(col(ACCENT), 0.9));
+    }
+}
+
+/// A resize handle: small white square with an accent border (window coords).
+fn paint_handle_box(window: &mut gpui::Window, center: Point<Pixels>) {
+    let s = 8.;
+    let origin = center - point(px(s / 2.), px(s / 2.));
+    window.paint_quad(fill(
+        Bounds { origin, size: size(px(s), px(s)) },
+        col(0xffffff),
+    ));
+    window.paint_quad(fill(
+        Bounds { origin: origin + point(px(1.), px(1.)), size: size(px(s - 2.), px(s - 2.)) },
+        col(ACCENT),
+    ));
+}
+
+/// A vertex dot (window coords, radius scales with zoom).
+fn paint_handle_dot(window: &mut gpui::Window, center: Point<Pixels>, zoom: f32, color: gpui::Hsla) {
+    let d = (6. * zoom).max(5.);
+    window.paint_quad(fill(
+        Bounds {
+            origin: center - point(px(d / 2.), px(d / 2.)),
+            size: size(px(d), px(d)),
+        },
+        color,
+    ));
+    window.paint_quad(fill(
+        Bounds {
+            origin: center - point(px(d / 4.), px(d / 4.)),
+            size: size(px(d / 2.), px(d / 2.)),
+        },
+        col(BG),
+    ));
+}
+
+/// Detect a raster image format from magic bytes.
+fn detect_image_format(data: &[u8]) -> Option<ImageFormat> {
+    if data.starts_with(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a]) {
+        return Some(ImageFormat::Png);
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        return Some(ImageFormat::Jpeg);
+    }
+    if data.len() > 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        return Some(ImageFormat::Webp);
+    }
+    if data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a") {
+        return Some(ImageFormat::Gif);
+    }
+    if data.starts_with(b"BM") {
+        return Some(ImageFormat::Bmp);
+    }
+    if data.starts_with(b"<?xml") || data.starts_with(b"<!--") {
+        return Some(ImageFormat::Svg);
+    }
+    let head = String::from_utf8_lossy(&data[..data.len().min(256)]);
+    if head.trim_start().starts_with("<svg") {
+        return Some(ImageFormat::Svg);
+    }
+    None
+}
+
+/// Natural pixel dimensions of a raster image (PNG / JPEG / GIF / BMP / WebP
+/// header parse — no codec dependency). Pure — tested.
+fn image_dims(data: &[u8]) -> Option<(f32, f32)> {
+    if let Some(_) = data.strip_prefix(&[0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a][..]) {
+        if data.len() >= 24 {
+            let w = u32::from_be_bytes([data[16], data[17], data[18], data[19]]);
+            let h = u32::from_be_bytes([data[20], data[21], data[22], data[23]]);
+            return Some((w as f32, h as f32));
+        }
+        return None;
+    }
+    if data.starts_with(&[0xff, 0xd8, 0xff]) {
+        // JPEG: scan for a SOF0..SOF3 marker.
+        let mut i = 2;
+        while i + 9 < data.len() {
+            if data[i] != 0xff {
+                i += 1;
+                continue;
+            }
+            let marker = data[i + 1];
+            match marker {
+                0xc0..=0xc3 | 0xc5..=0xc7 | 0xc9..=0xcb | 0xcd..=0xcf => {
+                    let h = u16::from_be_bytes([data[i + 5], data[i + 6]]);
+                    let w = u16::from_be_bytes([data[i + 7], data[i + 8]]);
+                    return Some((w as f32, h as f32));
+                }
+                0xd8 | 0x01 => {
+                    i += 2;
+                }
+                0xd0..=0xd7 => {
+                    i += 2;
+                }
+                _ => {
+                    let seg = u16::from_be_bytes([data[i + 2], data[i + 3]]) as usize;
+                    i += 2 + seg;
+                }
+            }
+        }
+        return None;
+    }
+    if data.len() > 12 && &data[0..4] == b"RIFF" && &data[8..12] == b"WEBP" {
+        // VP8/VP8L/VP8X chunk headers.
+        let fourcc = &data[12..16];
+        match fourcc {
+            b"VP8X" if data.len() >= 30 => {
+                let w = u32::from_le_bytes([data[24], data[25], data[26], 0]);
+                let h = u32::from_le_bytes([data[27], data[28], data[29], 0]);
+                return Some((w as f32, h as f32));
+            }
+            b"VP8 " if data.len() >= 30 => {
+                let w = u16::from_le_bytes([data[26], data[27]]) & 0x3fff;
+                let h = u16::from_le_bytes([data[28], data[29]]) & 0x3fff;
+                return Some((w as f32, h as f32));
+            }
+            b"VP8L" if data.len() >= 25 => {
+                let bits = u32::from_le_bytes([data[21], data[22], data[23], data[24]]);
+                let w = (bits & 0x3fff) + 1;
+                let h = ((bits >> 14) & 0x3fff) + 1;
+                return Some((w as f32, h as f32));
+            }
+            _ => {}
+        }
+        return None;
+    }
+    if data.len() > 10 && (data.starts_with(b"GIF87a") || data.starts_with(b"GIF89a")) {
+        let w = u16::from_le_bytes([data[6], data[7]]);
+        let h = u16::from_le_bytes([data[8], data[9]]);
+        return Some((w as f32, h as f32));
+    }
+    if data.len() >= 26 && data.starts_with(b"BM") {
+        let w = u16::from_le_bytes([data[18], data[19]]) as i32;
+        let h = i16::from_le_bytes([data[22], data[23]]);
+        return Some((w as f32, h.abs() as f32));
+    }
+    None
+}
+
+/// Rasterize an SVG to PNG bytes at a 4× bake (keeps shapes sharp when the
+/// document is zoomed in). Returns (png_bytes, natural_w, natural_h).
+fn rasterize_svg(bytes: &[u8]) -> Result<(Vec<u8>, f32, f32), String> {
+    // Same font handling as gpui's own SVG renderer (system fonts).
+    fn usvg_options() -> usvg::Options<'static> {
+        use std::sync::LazyLock;
+        static FONT_DB: LazyLock<Arc<usvg::fontdb::Database>> = LazyLock::new(|| {
+            let mut db = usvg::fontdb::Database::new();
+            db.load_system_fonts();
+            Arc::new(db)
+        });
+        let default_font_resolver = usvg::FontResolver::default_font_selector();
+        let font_resolver = Box::new(
+            move |font: &usvg::Font, db: &mut Arc<usvg::fontdb::Database>| {
+                if db.is_empty() {
+                    *db = FONT_DB.clone();
+                }
+                default_font_resolver(font, db)
+            },
+        );
+        usvg::Options {
+            font_resolver: usvg::FontResolver {
+                select_font: font_resolver,
+                select_fallback: usvg::FontResolver::default_fallback_selector(),
+            },
+            ..Default::default()
+        }
+    }
+    let tree = usvg::Tree::from_data(bytes, &usvg_options()).map_err(|e| format!("{e}"))?;
+    let svg_size = tree.size();
+    let natural_w: f32 = svg_size.width();
+    let natural_h: f32 = svg_size.height();
+    // Bake at 4x, capping the pixel budget.
+    const MAX_PX: f32 = 4096.;
+    let scale: f32 = 4f32
+        .min(MAX_PX / natural_w.max(1.))
+        .min(MAX_PX / natural_h.max(1.));
+    let mut pixmap = resvg::tiny_skia::Pixmap::new(
+        (natural_w * scale) as u32,
+        (natural_h * scale) as u32,
+    )
+    .ok_or("invalid SVG size")?;
+    resvg::render(
+        &tree,
+        resvg::tiny_skia::Transform::from_scale(scale, scale),
+        &mut pixmap.as_mut(),
+    );
+    let png = pixmap.encode_png().map_err(|e| format!("{e}"))?;
+    Ok((png, natural_w, natural_h))
+}
+
+/// Human name for a grid style (status line).
+fn grid_style_name(style: GridStyle) -> &'static str {
+    match style {
+        GridStyle::Lines => "lines",
+        GridStyle::Dots => "dots",
+        GridStyle::Mixed => "mixed",
     }
 }
 
@@ -7280,7 +9461,6 @@ fn fit_transform(min: (f32, f32), max: (f32, f32), viewport: (f32, f32)) -> (f32
 #[cfg(test)]
 mod ui_tests {
     use super::{filter_kinds, fit_transform, palette_filter, palette_match_score, parse_period_us, CompFilter, PaletteEntry, MenuAction, ALL_KINDS};
-
     #[test]
     fn parse_periods() {
         assert_eq!(parse_period_us("0.1ms"), Some(100));
@@ -8505,6 +10685,13 @@ pub const SHORTCUTS_LIST: &[(&str, &str)] = &[
     ("Cancel / Close", "Esc"),
     ("Shortcuts", "F1"),
     ("Settings", "Ctrl+,"),
+    ("— Document drawing tools —", ""),
+    ("Pencil / Text", "P / X"),
+    ("Rectangle / Ellipse", "R / O"),
+    ("Polygon (click vertices)", "G"),
+    ("Add Image / Add SVG", "Ctrl+I / Ctrl+G"),
+    ("Close polygon", "double-click / Enter"),
+    ("Back to Select tool", "Esc"),
 ];
 
 impl LogixApp {
@@ -8728,7 +10915,7 @@ impl LogixApp {
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .child(div().child(format!("Grid: {}", if self.show_grid { "ON" } else { "OFF" })).flex_1().text_size(px(12.)).text_color(col(TEXT)))
+                                    .child(div().child(format!("Default grid: {}", if self.home_grid.show { "ON" } else { "OFF" })).flex_1().text_size(px(12.)).text_color(col(TEXT)))
                                     .child(
                                         div()
                                             .id("settings-grid")
@@ -8740,7 +10927,7 @@ impl LogixApp {
                                             .bg(alpha(col(0xffffff), 0.08))
                                             .child("TOGGLE")
                                             .on_click(cx.listener(|this, _, _, cx| {
-                                                this.show_grid = !this.show_grid;
+                                                this.home_grid.show = !this.home_grid.show;
                                                 this.save_prefs();
                                                 cx.notify();
                                             })),
@@ -9069,7 +11256,9 @@ impl Render for LogixApp {
         let bounds_rc = self.canvas_bounds.clone();
         let pan = self.pan;
         let zoom = self.zoom;
-        let show_grid = self.show_grid;
+        // Document grid + annotation shapes.
+        let grid = self.grid();
+        let doc_visible = self.circuit.doc.visible;
         // Wire geometry is in canvas coordinates; paint_scene converts to
         // window coordinates (bounds.origin + pan + canvas coords).
         let wires = self.wire_geoms();
@@ -9080,13 +11269,67 @@ impl Render for LogixApp {
 
         let components = self.render_components(cx);
 
+        // Style panel needs &mut self; build it before the element chain.
+        let style_panel = self.render_style_panel(cx);
+
+        // Annotation shapes: behind-layers paint under the circuit, the rest
+        // (plus selection UI) over it. Text/images render as divs.
+        let shapes = self.shapes_sorted();
+        let shapes_bg: Vec<Shape> = doc_visible
+            .then(|| shapes.iter().filter(|s| s.behind).cloned().collect())
+            .unwrap_or_default();
+        let shapes_fg: Vec<Shape> = doc_visible
+            .then(|| shapes.iter().filter(|s| !s.behind).cloned().collect())
+            .unwrap_or_default();
+        let sel_shapes: Vec<Shape> = shapes
+            .iter()
+            .filter(|s| self.selected_shapes.contains(&s.id))
+            .cloned()
+            .collect();
+        // Live drawing preview + image placement preview.
+        let draft_preview = self.shape_draft.as_ref().and_then(|d| d.preview()).map(|kind| Shape {
+            id: 0,
+            kind,
+            style: ShapeStyle {
+                fill: None,
+                stroke: Some(ACCENT),
+                stroke_w: 2.,
+                opacity: 1.,
+                dash: Dash::Dashed,
+            },
+            z: 0,
+            behind: false,
+            locked: false,
+        });
+        let place_preview = self.place_asset.as_ref().and_then(|(a, w, h)| {
+            self.place_pos.map(|(x, y)| Shape {
+                id: 0,
+                kind: ShapeKind::Image { x: x - w / 2., y: y - h / 2., w: *w, h: *h, asset: a.clone() },
+                style: ShapeStyle::default(),
+                z: 0,
+                behind: false,
+                locked: false,
+            })
+        });
+        // gpui image elements for Image shapes, cached per shape id so the
+        // (multi-MB) bytes are converted once.
+        let doc_divs = if doc_visible { self.render_doc_divs(cx) } else { Vec::new() };
+
         let canvas_layer = canvas(
             move |bounds, _, _| {
                 *bounds_rc.borrow_mut() = Some(bounds);
             },
             move |bounds, _, window, _| {
                 let _ = bounds;
-                paint_scene(window, bounds, pan, zoom, wires, pending, show_grid);
+                paint_scene(window, bounds, pan, zoom, wires, pending, grid, shapes_bg);
+            },
+        )
+        .absolute()
+        .inset_0();
+        let fg_canvas = canvas(
+            move |_, _, _| {},
+            move |bounds, _, window, _| {
+                paint_doc_fg(window, bounds, pan, zoom, shapes_fg, sel_shapes, draft_preview, place_preview);
             },
         )
         .absolute()
@@ -9125,7 +11368,10 @@ impl Render for LogixApp {
                 .bg(col(BG))
                 .child(canvas_layer)
                 .children(components)
+                .children(doc_divs)
+                .child(fg_canvas)
                 .when_some(marquee, |el, m| el.child(m))
+                .when_some(style_panel, |el, p| el.child(p))
                 .on_mouse_down(MouseButton::Left, cx.listener(Self::canvas_mouse_down))
                 .on_mouse_down(MouseButton::Right, cx.listener(Self::canvas_mouse_down))
                 .on_mouse_move(cx.listener(Self::canvas_mouse_move))
@@ -9176,6 +11422,13 @@ impl Render for LogixApp {
             .on_action(cx.listener(Self::paste_selection))
             .on_action(cx.listener(Self::select_all_action))
             .on_action(cx.listener(Self::convert_selection))
+            .on_action(cx.listener(Self::tool_pencil))
+            .on_action(cx.listener(Self::tool_text))
+            .on_action(cx.listener(Self::tool_rect))
+            .on_action(cx.listener(Self::tool_ellipse))
+            .on_action(cx.listener(Self::tool_polygon))
+            .on_action(cx.listener(Self::import_image))
+            .on_action(cx.listener(Self::import_svg))
             .on_action(cx.listener(Self::cancel_pending))
             .on_action(cx.listener(Self::toggle_run))
             .on_action(cx.listener(Self::step_once))
@@ -9252,6 +11505,155 @@ impl Render for LogixApp {
             .when_some(settings_overlay, |root, overlay| root.child(overlay))
             .when_some(samples_overlay, |root, overlay| root.child(overlay))
             .when_some(recovery_overlay, |root, overlay| root.child(overlay))
+    }
+}
+
+#[cfg(test)]
+mod doc_tests {
+    use super::*;
+
+    #[test]
+    fn grid_lod_hides_minor_first() {
+        // At 1:1 with pitch 40 everything paints.
+        assert_eq!(grid_layers(40., 5, 1.), (true, true, true));
+        // Zoomed out: minor lines and dots drop out, majors stay longer.
+        let (minor, major, dots) = grid_layers(40., 5, 0.15);
+        assert!(!minor && !dots);
+        assert!(major, "40 × 5 × 0.15 = 30 px still visible");
+        // Extreme zoom-out: nothing but axes.
+        let (minor, major, _) = grid_layers(40., 5, 0.1);
+        assert!(!minor);
+        assert!(major, "20 px — majors still visible");
+        let (minor, major, _) = grid_layers(40., 5, 0.03);
+        assert!(!minor && !major);
+    }
+
+    #[test]
+    fn simplify_polyline_collapses_straight_runs() {
+        let straight = vec![(0., 0.), (10., 0.), (20., 0.), (30., 0.)];
+        assert_eq!(simplify_polyline(&straight, 1.5), vec![(0., 0.), (30., 0.)]);
+        let bendy = vec![(0., 0.), (10., 10.), (20., 0.)];
+        assert_eq!(simplify_polyline(&bendy, 1.5), bendy, "real bends survive");
+        // Two-point input is returned as-is.
+        assert_eq!(simplify_polyline(&[(0., 0.), (5., 5.)], 1.5), vec![(0., 0.), (5., 5.)]);
+    }
+
+    #[test]
+    fn draft_finish_normalizes_and_snaps() {
+        // Drag from (120, 56) to (40, 24): normalized, snapped to GRID (8).
+        let mut d = ShapeDraft::new(DraftKind::Rect, (120., 56.));
+        d.dragged = true;
+        d.cur = (43., 26.);
+        match d.finish(true) {
+            Some(ShapeKind::Rect { x, y, w, h }) => {
+                assert_eq!((x, y, w, h), (40., 24., 80., 32.));
+            }
+            other => panic!("wrong: {other:?}"),
+        }
+        // Degenerate (tiny) drafts are rejected.
+        d.cur = (121., 57.);
+        assert!(d.finish(true).is_none());
+        // Triangle: apex centred on top, base on the bottom.
+        let mut t = ShapeDraft::new(DraftKind::Triangle, (100., 96.));
+        t.dragged = true;
+        t.cur = (20., 224.);
+        match t.finish(true) {
+            Some(ShapeKind::Polygon { points }) => {
+                assert_eq!(points.len(), 3);
+                assert_eq!(points[0], (64., 96.), "apex snapped, centred");
+                assert_eq!(points[1], (104., 224.), "base right");
+                assert_eq!(points[2], (24., 224.), "base left");
+            }
+            other => panic!("wrong: {other:?}"),
+        }
+        // Pencil with too few points is rejected.
+        let mut p = ShapeDraft::new(DraftKind::Pencil, (0., 0.));
+        p.dragged = true;
+        assert!(p.finish(false).is_none());
+        p.pts.push((30., 0.));
+        assert!(p.finish(false).is_some());
+        // Polygon needs 3 vertices.
+        let mut g = ShapeDraft::new(DraftKind::Polygon, (0., 0.));
+        g.pts.push((50., 10.));
+        assert!(g.finish(false).is_none());
+        g.pts.push((25., 60.));
+        assert!(g.finish(false).is_some());
+    }
+
+    #[test]
+    fn marquee_selects_shapes() {
+        let mut d = DocLayer::default();
+        let a = d.add(ShapeKind::Rect { x: 0., y: 0., w: 50., h: 50. }, ShapeStyle::default(), true);
+        let _b = d.add(ShapeKind::Rect { x: 400., y: 400., w: 50., h: 50. }, ShapeStyle::default(), true);
+        let hit = LogixApp::marquee_select_shapes_at(&d, point(px(-10.), px(-10.)), point(px(100.), px(100.)));
+        assert_eq!(hit, HashSet::from([a]));
+        let all = LogixApp::marquee_select_shapes_at(&d, point(px(1000.), px(1000.)), point(px(-10.), px(-10.)));
+        assert_eq!(all.len(), 2);
+    }
+
+    #[test]
+    fn handle_resize_moves_corners_and_refuses_collapse() {
+        let orig = ShapeKind::Rect { x: 100., y: 100., w: 100., h: 60. };
+        // SE handle (4) dragged to a new corner.
+        match LogixApp::handle_resize(&orig, 4, 240., 220.) {
+            Some(ShapeKind::Rect { x, y, w, h }) => {
+                assert_eq!((x, y, w, h), (100., 100., 140., 120.));
+            }
+            other => panic!("wrong: {other:?}"),
+        }
+        // NW handle (0) dragged past the opposite corner: normalized.
+        match LogixApp::handle_resize(&orig, 0, 40., 60.) {
+            Some(ShapeKind::Rect { x, y, w, h }) => {
+                assert_eq!((x, y, w, h), (40., 60., 160., 100.));
+            }
+            other => panic!("wrong: {other:?}"),
+        }
+        // Collapse (handle dragged past the min size) is refused.
+        assert!(LogixApp::handle_resize(&orig, 4, 102., 102.).is_none());
+        // Polygons don't resize via handles.
+        let tri = ShapeKind::Polygon { points: vec![(0., 0.), (10., 0.), (5., 9.)] };
+        assert!(LogixApp::handle_resize(&tri, 4, 50., 50.).is_none());
+    }
+
+    #[test]
+    fn image_format_detection_and_dims() {
+        // Minimal PNG header: signature + IHDR with 320x200.
+        let mut png = vec![0x89, b'P', b'N', b'G', 0x0d, 0x0a, 0x1a, 0x0a, 0, 0, 0, 13, b'I', b'H', b'D', b'R'];
+        png.extend_from_slice(&320u32.to_be_bytes());
+        png.extend_from_slice(&200u32.to_be_bytes());
+        assert_eq!(detect_image_format(&png), Some(ImageFormat::Png));
+        assert_eq!(image_dims(&png), Some((320., 200.)));
+        assert_eq!(detect_image_format(b"\xff\xd8\xff\xe0 rest of jpeg"), Some(ImageFormat::Jpeg));
+        assert_eq!(detect_image_format(b"GIF89a...."), Some(ImageFormat::Gif));
+        assert_eq!(detect_image_format(b"BM...."), Some(ImageFormat::Bmp));
+        assert_eq!(detect_image_format(b"<svg xmlns=\"...\"/>"), Some(ImageFormat::Svg));
+        assert_eq!(detect_image_format(b"RIFF1234WEBPVP8...."), Some(ImageFormat::Webp));
+        assert_eq!(detect_image_format(b"nope"), None);
+        assert_eq!(image_dims(b"nope"), None);
+    }
+
+    #[test]
+    fn shape_helpers_bbox_and_z_order() {
+        // Bounding boxes drive hit tests, so spot-check text/image boxes.
+        let text = ShapeKind::Text { x: 10., y: 20., text: "Hello".into(), size: 20. };
+        let (x0, y0, x1, y1) = shape_bbox(&text);
+        assert!(x1 > x0 && y1 > y0);
+        assert_eq!(y1 - y0, 25.); // 20 × 1.25 line height
+        let asset = std::sync::Arc::new(ImageAsset { data: vec![0], fmt: "png".into() });
+        let img = ShapeKind::Image { x: 0., y: 0., w: 32., h: 16., asset };
+        let (ix0, _, ix1, _) = shape_bbox(&img);
+        assert_eq!((ix0, ix1), (0., 32.));
+        // z-order helpers reorder without touching ids.
+        let mut d = DocLayer::default();
+        let a = d.add(ShapeKind::Rect { x: 0., y: 0., w: 10., h: 10. }, ShapeStyle::default(), true);
+        let b = d.add(ShapeKind::Rect { x: 0., y: 0., w: 10., h: 10. }, ShapeStyle::default(), true);
+        d.send_to_back(&[a]);
+        let sorted = d.sorted();
+        assert_eq!(sorted[0].id, a);
+        assert_eq!(sorted[1].id, b);
+        d.bring_to_front(&[a]);
+        let sorted = d.sorted();
+        assert_eq!(sorted[1].id, a);
     }
 }
 

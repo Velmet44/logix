@@ -10,7 +10,9 @@ compile your circuits into reusable ICs, and drive LED matrices and
 
 ## Features
 
-- **Build circuits** on an infinite, pannable, zoomable canvas (snap-to-grid).
+- **Build circuits** on an infinite, pannable, zoomable canvas (snap-to-grid)
+  with a real **document grid** — lines / dots / mixed styles, major +
+  minor hierarchy, red origin axes, per-document pitch, zoom-aware LOD.
 - **Components**: INPUT toggle, momentary BUTTON, CLOCK (100 ms–5 s, custom
   speeds via right-click), CONST-HI/LO, STEP pulse, SWITCH/BTN banks,
   KEYPAD, LED, RGB lamp, 4-bit **7-segment** display, addressable
@@ -22,6 +24,12 @@ compile your circuits into reusable ICs, and drive LED matrices and
 - **Live simulation** — discrete tick-based propagation (one gate delay per
   tick), so latches, oscillators and clocked circuits behave properly.
   **NO LAG mode** settles gates instantly for combinational circuits.
+- **Document tools** — an annotation layer with a real drawing toolkit:
+  freehand pencil, text, rectangle, ellipse, triangle, free polygon, fill +
+  stroke with a swatch panel, opacity, z-order, image import (PNG/JPEG/
+  WebP/GIF/BMP) and SVG import (rasterized 4× for sharp zooming). Make the
+  project look like a proper datasheet; it exports with the SVG export and
+  never touches the simulation.
 - **Compile circuits into ICs** — select components and Convert to IC: INPUTs/
   BUTTONs become input pins, LEDs become output pins. Saved as `.lic`
   (global library or inside the open project), opened for editing, and live
@@ -54,6 +62,8 @@ compile your circuits into reusable ICs, and drive LED matrices and
 | Context menu                  | right-click (component / wire / canvas)      |
 | Run / pause                   | `space`                                      |
 | Save / open                   | `ctrl-s` / `ctrl-o` (tabs, `●` = unsaved)    |
+| Draw shapes / freehand        | `r` rect · `o` ellipse · `g` polygon · `p` pencil |
+| Add text / image / SVG        | `x` · `ctrl-i` · `ctrl-g` (DOC rail has all) |
 | Cancel wiring / menus / select| `esc`                                       |
 
 ## Demo pack
@@ -128,7 +138,8 @@ Ready-made Windows builds (exe + `demos/`) are attached to releases.
 
 ```
 src/main.rs     app entry, window creation, key bindings
-src/circuit.rs  data model, geometry, simulation engine, IC compiler, JSON
+src/circuit.rs  data model, geometry, simulation engine, IC compiler, JSON,
+                document layer (annotation shapes + per-document grid)
 src/theme.rs    colours
 src/ui.rs       toolbar, palette, canvas rendering, wiring, menus, dialogs
 src/project.rs  projects, .lcr/.lic/.lpr formats, IC library, file watcher

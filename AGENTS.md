@@ -109,6 +109,10 @@ everything with `cargo test --locked`.
 - `.lcr` / `.lic` files are versioned envelopes with stable UUIDs; always add
   `#[serde(default)]` to new serialized fields so old saves and the demo pack
   keep loading. Bare-JSON legacy circuits load via fallback — don't break it.
+- `Circuit.doc` is the annotation layer (shapes + per-document `GridProps`).
+  It's documentation only: `compile_ic` strips it, and nothing in the sim
+  (`step_once`, `init_state`, filters) may read it. Image bytes live in
+  `Arc<ImageAsset>` so undo snapshots don't duplicate megabytes.
 - IC references resolve by UUID with embedded-snapshot fallback; the
   `Builtin` `IcScope` variant is retired but must keep deserializing.
 - User-data paths must check `HOME` then fall back to `USERPROFILE`

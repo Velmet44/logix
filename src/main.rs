@@ -41,7 +41,14 @@ actions!(
         ImportLic,
         ExportLic,
         OpenShortcuts,
-        OpenSettings
+        OpenSettings,
+        ToolPencil,
+        ToolText,
+        ToolRect,
+        ToolEllipse,
+        ToolPolygon,
+        ImportImage,
+        ImportSvg
     ]
 );
 
@@ -87,6 +94,14 @@ pub fn main() {
             KeyBinding::new("ctrl-e", ExportSvg, Some("Logix")),
             KeyBinding::new("f1", OpenShortcuts, Some("Logix")),
             KeyBinding::new("ctrl-,", OpenSettings, Some("Logix")),
+            // Document drawing tools (Esc returns to Select).
+            KeyBinding::new("p", ToolPencil, Some("Logix")),
+            KeyBinding::new("r", ToolRect, Some("Logix")),
+            KeyBinding::new("o", ToolEllipse, Some("Logix")),
+            KeyBinding::new("g", ToolPolygon, Some("Logix")),
+            KeyBinding::new("x", ToolText, Some("Logix")),
+            KeyBinding::new("ctrl-i", ImportImage, Some("Logix")),
+            KeyBinding::new("ctrl-g", ImportSvg, Some("Logix")),
         ]);
 
         let bounds = Bounds::centered(None, size(px(1280.), px(800.)), cx);
