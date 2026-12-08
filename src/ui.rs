@@ -519,6 +519,8 @@ pub struct LogixApp {
     /// Simulation turbo multiplier: ticks run per loop wake (1, 2, 5, 10, 100).
     speed_mult: u32,
     instant: bool,
+    /// Remove-lag rendering: skip drawing connections entirely.
+    show_wires: bool,
     zoom: f32,
     library: Vec<IcDef>,
     dialog: Option<IcDialog>,
@@ -994,6 +996,7 @@ impl LogixApp {
             speed_mult: cfg.speed_mult.max(1),
             instant: false,
             zoom,
+            show_wires: true,
             library: Vec::new(),
             dialog: None,
             clock_menu: None,
@@ -7126,6 +7129,29 @@ impl LogixApp {
                 }
             )
             .child(self.tool_button(
+                "btn-wires",
+                if self.show_wires { "NO WIRES" } else { "SHOW WIRES" },
+                if self.show_wires {
+                    ButtonStyle::Default
+                } else {
+                    ButtonStyle::Primary
+                },
+                cx,
+                |this, cx| {
+                    this.show_wires = !this.show_wires;
+                    this.status = if this.show_wires {
+                        "Connections visible again".into()
+                    } else {
+                        format!(
+                            "Connections hidden — render lag removed ({} wires skipped)",
+                            this.circuit.wires.len()
+                        )
+                        .into()
+                    };
+                    cx.notify();
+                },
+            ))
+            .child(self.tool_button(
                 "btn-nolag",
                 if self.instant { "NO LAG" } else { "DELAY" },
                 if self.instant {
@@ -11261,7 +11287,9 @@ impl Render for LogixApp {
         let doc_visible = self.circuit.doc.visible;
         // Wire geometry is in canvas coordinates; paint_scene converts to
         // window coordinates (bounds.origin + pan + canvas coords).
-        let wires = self.wire_geoms();
+        // Remove-lag mode skips connections entirely — huge frame saving on
+        // wire-heavy circuits (the pending preview still renders).
+        let wires = if self.show_wires { self.wire_geoms() } else { Vec::new() };
         let pending = self.pending_from.and_then(|p| {
             let start = self.pin_canvas_pos(p)?;
             Some((start, self.pending_end))
